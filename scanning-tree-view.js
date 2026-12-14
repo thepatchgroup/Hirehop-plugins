@@ -218,44 +218,6 @@
  *    applied, this time at the right height, with every row below it
  *    shifted down correctly and nothing overlapping.
  *
- * 5) Prep Progress bar
- *    A thin progress bar across the very top of the scanning screen -
- *    above the Warehouse Notes banner/panel and above the
- *    left_pane/grid_pane row, so it's the first thing visible on the
- *    screen regardless of which scan "kind" is actually open. Always
- *    shows the job's PREP JOB (kind 1) completion specifically, never
- *    whatever kind the screen happens to be showing - so a Check-job-out
- *    screen still shows "is this job fully prepped yet", which is
- *    usually the more useful question at that point. Labelled "Prep
- *    Progress", with the bar itself plus "<scanned> / <ordered>
- *    (<pct>%)" text - not just a bare bar.
- *
- *    Data comes from /modules/scanning/get_prep_list.php?main_id=<job>
- *    &kind=1 - a flat (non-tree) summary of every line on the job's Prep
- *    job pass, each with `ordered`/`scanned`/`remain` counts. This is
- *    fetched independently of whatever grid data the screen's own
- *    "kind" has loaded (confirmed this returns full, correct totals even
- *    when the screen itself is open on a completely different kind).
- *    Totals are summed across every row that isn't a heading/comment
- *    (TYPE 5/100 - see HEADING_TYPE/COMMENT_TYPE), clamping any
- *    individual line's scanned count to its ordered count first so an
- *    over-scanned item can't push the overall percentage past 100%.
- *    Hidden entirely if the job has nothing on its Prep job pass
- *    (ordered totals to 0) or the fetch fails - same "nothing to show,
- *    so show nothing" convention as the Warehouse Notes panel.
- *
- *    Loaded once per job (on initial_data_loaded, and replayed if this
- *    plugin attaches to an already-loaded screen), refreshed immediately
- *    after any scan made while this screen itself is open on kind 1
- *    (Prep job), and otherwise re-polled every
- *    PREP_PROGRESS_POLL_INTERVAL_MS so it still catches prep work done
- *    on another terminal, or another kind's screen, while this one sits
- *    open. Being an always-visible, full-width row rather than something
- *    conditionally shown by breakpoint (unlike the Warehouse Notes
- *    panel/banner split), it has to shrink left_pane/grid_pane by its
- *    own height too whenever it's visible, same mechanism already used
- *    for the mobile notes banner (see shrinkForExtraRows).
- *
  * Verified against HireHop's own scanning.js (pqgrid.min.js v11.2.1b)
  * on a live scanning screen in September/October 2026. If HireHop
  * changes the internals of the scanning module, this may need
@@ -313,9 +275,9 @@
   // a PHP error, and multiple "equal" conditions joined with OR are
   // silently ignored) - so the whole catalogue is paged through and
   // cached instead of asking per item. The job-wide listing endpoint
-  // that DOES return every item in one call (get_prep_list.php, used
-  // by the Prep Progress bar below) doesn't carry this catalogue-level
-  // reminder field at all - only the job-line-specific MEMO field (the
+  // that DOES return every item in one call (get_prep_list.php) doesn't
+  // carry this catalogue-level reminder field at all - only the
+  // job-line-specific MEMO field (the
   // separate, already-loaded yellow pill).
   //
   // Each "bucket" (one localStorage key) holds every cached entry for
@@ -813,8 +775,7 @@
   }
 
   // Any full-width row we've inserted above the left_pane/grid_pane row
-  // (the mobile notes banner, and now the always-visible Prep Progress
-  // bar) is sitting there as extra height HireHop's own fixed-pixel
+  // (the mobile notes banner) is sitting there as extra height HireHop's own fixed-pixel
   // left_pane/grid_pane sizing knows nothing about, so both need to
   // shrink by the total of whichever of these rows are actually visible
   // right now, or the bottom of the grid runs past the visible area
@@ -824,10 +785,6 @@
     var banner = instance.__wh_notes_banner;
     if (banner && banner.length && banner.is(':visible')) {
       extra += (banner.outerHeight(true) || 0);
-    }
-    var progressBar = instance.__wh_prep_progress_bar;
-    if (progressBar && progressBar.length && progressBar.is(':visible')) {
-      extra += (progressBar.outerHeight(true) || 0);
     }
     if (!extra) return;
     var newHeight = Math.max(instance.left_pane.height() - extra, 200);
@@ -874,135 +831,6 @@
         banner.hide();
       }
       if (instance.resize_left_pane) instance.resize_left_pane();
-    });
-  }
-
-  // --- Prep Progress bar ---
-  // (see header comment for the full design/rationale)
-
-  var PREP_PROGRESS_KIND = 1; // always Prep job, regardless of the screen's own kind
-  var PREP_PROGRESS_POLL_INTERVAL_MS = 45000;
-
-  // Sums ordered/scanned across every non-heading/comment row of a
-  // get_prep_list.php response, clamping each line's scanned count to
-  // its own ordered count first so one over-scanned item can't push the
-  // overall percentage past 100%. Returns null when there's nothing on
-  // the Prep job pass at all (ordered totals to 0) - the caller treats
-  // that the same as "no data", hiding the bar rather than showing an
-  // empty/zero one.
-  function computePrepProgressFromRows(rows) {
-    var ordered = 0, scanned = 0;
-    (rows || []).forEach(function (r) {
-      if (!r || r.TYPE === HEADING_TYPE || r.TYPE === COMMENT_TYPE) return;
-      if (typeof r.ordered !== 'number') return;
-      var ord = r.ordered || 0;
-      var scn = typeof r.scanned === 'number' ? r.scanned : 0;
-      ordered += ord;
-      scanned += Math.min(scn, ord);
-    });
-    if (ordered <= 0) return null;
-    return { ordered: ordered, scanned: scanned, pct: Math.round((100 * scanned) / ordered) };
-  }
-
-  // Always fetches the Prep job (kind 1) pass for the given job, no
-  // matter what kind the screen itself currently has open - this is a
-  // standalone request, independent of the screen's own loaded grid
-  // data, same endpoint confirmed live via the Warehouse board plugin.
-  function fetchPrepProgress(jobId) {
-    var url = '/modules/scanning/get_prep_list.php?main_id=' +
-      encodeURIComponent(jobId) + '&kind=' + PREP_PROGRESS_KIND;
-    return fetch(url, { credentials: 'same-origin' })
-      .then(function (res) { return res.json(); })
-      .then(function (resp) { return computePrepProgressFromRows(resp && resp.rows); })
-      .catch(function (e) {
-        console.warn('[scanning-tree-view plugin] could not load Prep job progress', e);
-        return null;
-      });
-  }
-
-  // Builds the bar once per instance: a full-width row above
-  // left_pane/grid_pane (inserted the same way as the mobile notes
-  // banner - see ensureNotesBanner), created BEFORE that banner/panel
-  // on first load so it ends up topmost regardless of screen width.
-  // Starts hidden, same "nothing to show yet" convention as the notes
-  // panel/banner.
-  function ensurePrepProgressBar(instance) {
-    if (instance.__wh_prep_progress_bar) return instance.__wh_prep_progress_bar;
-    if (!instance.left_pane) return null;
-    var bar = $('<div>', { class: 'wh_prep_progress_bar' })
-      .css({
-        display: 'none',
-        gridColumn: '1 / -1',
-        minWidth: 0,
-        width: '80%',
-        margin: '0 auto 6px auto',
-        boxSizing: 'border-box'
-      })
-      .insertBefore(instance.left_pane);
-    var head = $('<div>', {
-      style: 'display:flex; justify-content:space-between; align-items:baseline;' +
-        'font-size:12px; margin-bottom:3px;'
-    }).appendTo(bar);
-    $('<span>', { text: 'Prep Progress', style: 'font-weight:bold; color:#555;' }).appendTo(head);
-    var text = $('<span>', { class: 'wh_prep_progress_text', style: 'color:#555;' }).appendTo(head);
-    var track = $('<div>', {
-      style: 'height:6px; border-radius:3px; background:#e4e4e4; overflow:hidden;'
-    }).appendTo(bar);
-    var fill = $('<div>', {
-      class: 'wh_prep_progress_fill',
-      style: 'height:100%; width:0%; border-radius:3px; background:#4a90d9;' +
-        'transition:width .3s ease, background .3s ease;'
-    }).appendTo(track);
-    instance.__wh_prep_progress_bar = bar;
-    instance.__wh_prep_progress_fill = fill;
-    instance.__wh_prep_progress_text = text;
-    return bar;
-  }
-
-  // Shows/hides/updates the bar for a fetch result (or null - hides it).
-  // Separate from applyPrepProgress/refreshPrepProgress below so both
-  // the initial load and the periodic refresh render through one place.
-  function updatePrepProgressDisplay(instance, result) {
-    var bar = ensurePrepProgressBar(instance);
-    if (!bar) return;
-    if (!result) {
-      bar.hide();
-    } else {
-      instance.__wh_prep_progress_fill.css({
-        width: result.pct + '%',
-        background: result.pct >= 100 ? '#4caf50' : '#4a90d9'
-      });
-      instance.__wh_prep_progress_text.text(result.scanned + ' / ' + result.ordered + ' (' + result.pct + '%)');
-      bar.show();
-    }
-    if (instance.resize_left_pane) instance.resize_left_pane();
-  }
-
-  // Loads Prep Progress for whatever job is currently on screen. Skips
-  // the fetch if we already loaded this job (tracked via
-  // __wh_prep_progress_main_id - the periodic poll is what keeps an
-  // already-loaded job's bar fresh from here), and bails out cleanly if
-  // the user has switched jobs again before a slow fetch comes back.
-  function applyPrepProgress(instance, mainId) {
-    if (!instance.left_pane) return;
-    if (instance.__wh_prep_progress_main_id === mainId && instance.__wh_prep_progress_bar) return;
-    instance.__wh_prep_progress_main_id = mainId;
-    fetchPrepProgress(mainId).then(function (result) {
-      if (instance.__wh_prep_progress_main_id !== mainId) return; // job changed again meanwhile
-      updatePrepProgressDisplay(instance, result);
-    });
-  }
-
-  // Re-fetches and updates the bar for whatever job is already loaded,
-  // without the "already loaded this job" short-circuit above - used by
-  // the periodic poll, and right after a scan made on this screen while
-  // it's open on the Prep job kind itself.
-  function refreshPrepProgress(instance) {
-    var mainId = instance.__wh_prep_progress_main_id;
-    if (!mainId) return;
-    fetchPrepProgress(mainId).then(function (result) {
-      if (instance.__wh_prep_progress_main_id !== mainId) return; // job changed meanwhile
-      updatePrepProgressDisplay(instance, result);
     });
   }
 
@@ -1485,10 +1313,6 @@
       var result = origInitialDataLoaded.apply(this, arguments);
       defaultToTreeIfApplicable(this);
       applyTreeHideCompleted(this);
-      // Prep Progress is built/inserted before the Warehouse Notes
-      // panel/banner so it ends up topmost in the DOM (see
-      // ensurePrepProgressBar) - order matters here.
-      applyPrepProgress(this, this.options.main_id);
       applyWarehouseNote(this, this.options.kind, this.options.main_id);
       ensureCatalogueFresh(this);
       return result;
@@ -1505,12 +1329,6 @@
     instance.apply_data_changes = function (data_changes) {
       var result = origApplyDataChanges.apply(this, arguments);
       applyTreeHideCompleted(this);
-      // A scan made while this screen itself is open on the Prep job
-      // kind directly changes what Prep Progress measures - refresh
-      // right away rather than waiting for the next poll. Scans on any
-      // other kind don't affect it, so leave those to the poll below
-      // (keeps this cheap - no extra request on every ordinary scan).
-      if (this.options.kind === PREP_PROGRESS_KIND) refreshPrepProgress(this);
       return result;
     };
 
@@ -1545,7 +1363,6 @@
     // state the screen is already in.
     defaultToTreeIfApplicable(instance);
     applyTreeHideCompleted(instance);
-    applyPrepProgress(instance, instance.options.main_id);
     applyWarehouseNote(instance, instance.options.kind, instance.options.main_id);
     ensureCatalogueFresh(instance);
 
@@ -1557,15 +1374,6 @@
     setInterval(function () {
       applyTreeHideCompleted(instance);
     }, SYNC_POLL_INTERVAL_MS);
-
-    // Prep Progress isn't necessarily affected by anything that happens
-    // on THIS screen (another terminal could be doing the actual
-    // prepping while this one sits open on a different kind), so poll
-    // independently rather than relying only on the apply_data_changes
-    // hook above.
-    setInterval(function () {
-      refreshPrepProgress(instance);
-    }, PREP_PROGRESS_POLL_INTERVAL_MS);
 
     // Keeps a long-lived open tab's catalogue cache from going stale
     // without needing a reload - ensureCatalogueFresh itself is cheap
