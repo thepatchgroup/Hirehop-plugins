@@ -49,6 +49,19 @@
     size to their own text (no fixed width) so "Check job out" stays on
     one line instead of wrapping awkwardly.
 
+ 5) Scroll to today's date once the board has (re)loaded. HireHop's own
+    code already tries this itself, 100ms after the job list loads, but
+    only if the layout has actually settled by then - on a slow-loading/
+    rendering screen it can silently miss, leaving the board wherever it
+    happened to render (sometimes a date well in the past). This plugin
+    adds one extra, later attempt (SCROLL_TO_TODAY_DELAY_MS after load)
+    that does exactly what the board's own "Today" menu item does -
+    scroll `today_bar` into view - giving slow layouts time to finish
+    settling first. Applied after every load/refresh, including the
+    quiet 5-minute background auto-refresh (so the board keeps pulling
+    itself back to today even if nobody's touched it), not just the
+    initial page load or a manual "Refresh" click.
+
  Adding the note line and icon labels does make Outgoing cards a little
  taller than before; that's a deliberate trade-off the user asked for
  (wanted things "automatically in the job tile", not hidden behind a
@@ -87,8 +100,11 @@
  then wrap add_job_event and add_subcontractor_event to call the original
  and augment the div each returns. The widget already rebuilds the whole
  card list from scratch on every refresh (every 5 minutes, or whenever a
- filter/depot/period changes), so wrapping those two methods is enough —
- no extra polling/self-heal loop needed here.
+ filter/depot/period changes), so wrapping those two methods is enough
+ for the stripe/notes/title/scan-link features - no extra polling/self-
+ heal loop needed for those. The scroll-to-today retry (item 5 above)
+ additionally wraps data_loaded, since that's the one method that knows
+ when a fresh load/refresh has actually landed.
 */
 
 (function () {
@@ -96,6 +112,11 @@
   var WAREHOUSE_NOTES_FIELD = 'warehouse_notes';
   var POLL_INTERVAL_MS = 400;
   var POLL_TIMEOUT_MS = 30000;
+  // How long after a load/refresh to make our own extra attempt at
+  // scrolling today's date bar into view, on top of HireHop's own
+  // 100ms-after-load attempt - long enough that a slow device's layout
+  // has almost certainly finished settling by the time this fires.
+  var SCROLL_TO_TODAY_DELAY_MS = 1500;
 
   // Simple perceived-brightness heuristic (ITU-R BT.601), good enough to
   // choose readable label text against any of the configured swatch colours.
@@ -263,6 +284,23 @@
     return div;
   }
 
+  // Scrolls today's date bar into view, same target element the board's
+  // own "Today" menu item uses (confirmed live from warehouse.js: that
+  // menu item's click handler is just `if (instance.today_bar)
+  // instance.today_bar.scrollIntoView({behavior:"smooth", block:"start"})`).
+  // Deliberately uses "instant" rather than "smooth" here, UNLIKE that
+  // menu item - confirmed live that "smooth" can silently do nothing at
+  // all in some conditions (e.g. prefers-reduced-motion, or just certain
+  // browser/automation contexts), which would make this automatic,
+  // unattended correction quietly fail at the one thing it exists to do.
+  // A smooth animation only matters for a manual click someone's
+  // watching; an unattended correction just needs to reliably land.
+  function scrollToToday(instance) {
+    if (instance.today_bar) {
+      instance.today_bar.scrollIntoView({ behavior: 'instant', block: 'start' });
+    }
+  }
+
   function patchInstance(instance) {
     if (!instance || instance.__wh_notes_prep_plugin) return;
     instance.__wh_notes_prep_plugin = true;
@@ -280,6 +318,24 @@
       instance.add_subcontractor_event = function (data) {
         var div = origAddSubEvent.apply(this, arguments);
         return addIndicators(div, data);
+      };
+    }
+
+    // Scroll-to-today retry (see header item 5): called every time a
+    // load/refresh lands, regardless of whether that refresh itself
+    // asked to scroll to today - including the quiet background
+    // auto-refresh. Re-dispatched (not stacked) on every call, so a
+    // quick run of refreshes only ever leaves one pending attempt.
+    if (instance.data_loaded) {
+      var origDataLoaded = instance.data_loaded;
+      instance.data_loaded = function () {
+        var result = origDataLoaded.apply(this, arguments);
+        var that = this;
+        if (that.__wh_scroll_today_timer) clearTimeout(that.__wh_scroll_today_timer);
+        that.__wh_scroll_today_timer = setTimeout(function () {
+          scrollToToday(that);
+        }, SCROLL_TO_TODAY_DELAY_MS);
+        return result;
       };
     }
 
