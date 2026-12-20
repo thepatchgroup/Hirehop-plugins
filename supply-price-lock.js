@@ -13,6 +13,8 @@
  *    locked headings are off their price; press Apply price locks and every priced
  *    line in each of those headings is scaled by the same factor (list prices untouched, so it shows up as a discount) until the
  *    total matches. Kit contents are adjusted too (via HireHop's own Autopull save).
+ *  - Labour, logistics and other services are never discounted: only hire and sales
+ *    lines are re-priced, the rest count towards the heading total unchanged.
  *  - Ticking "Price Locked?" on a heading records the heading's current total as
  *    the locked price (overwriting any old figure) unless you typed a different one.
  *  - The job lock (tick Job Price Locked? in the job's Edit box) simply locks every
@@ -156,6 +158,14 @@
     return atoms;
   }
 
+  // Only hire and sales lines (HireHop kinds 2 and 3) are ever re-priced.
+  // Labour, logistics and other services keep their price but still count
+  // towards the heading total. This matches HireHop's own Apply discount.
+  function isScalable(node) {
+    var k = Number(node.data && node.data.kind);
+    return k === 2 || k === 3;
+  }
+
   function atomPrice(inst, node) {
     return inst.get_item_price(node.data) || 0;
   }
@@ -201,8 +211,8 @@
   function scalePlan(inst, atoms, target) {
     var priced = atoms.filter(function (a) { return atomPrice(inst, a) > 0; });
     var total = sumAtoms(inst, priced);
-    if (!priced.length || total <= 0) return { error: 'no priced lines to adjust' };
-    if (target <= 0) return { error: 'locked price is zero or negative' };
+    if (!priced.length || total <= 0) return { error: 'no hire lines to adjust (labour and logistics are never discounted)' };
+    if (target <= 0) return { error: 'the locked price is no more than the labour and logistics in it' };
     var factor = target / total;
     var lines = priced.map(function (a) {
       var old = atomPrice(inst, a);
@@ -341,7 +351,9 @@
       var atoms = headingAtoms(inst, tree, heads[i]);
       var total = sumAtoms(inst, atoms);
       if (!work && Math.abs(total - info.amount) >= TOLERANCE) {
-        work = { label: heads[i].data.title, atoms: atoms, target: info.amount, total: total };
+        var scal = atoms.filter(isScalable);
+        var fixed = round2(total - sumAtoms(inst, scal));
+        work = { label: heads[i].data.title, atoms: scal, target: round2(info.amount - fixed), total: total, goal: info.amount };
       }
     }
     if (work) return work;
@@ -406,8 +418,8 @@
     var heads = headingNodes(tree).filter(function (h) {
       var info = headingLockInfo(h);
       if (info.locked === job.locked) return false;
-      // Nothing to hold on an empty or unpriced heading.
-      if (job.locked && sumAtoms(inst, headingAtoms(inst, tree, h)) <= 0) return false;
+      // Nothing to hold on a heading with no priced hire lines (empty, or labour only).
+      if (job.locked && sumAtoms(inst, headingAtoms(inst, tree, h).filter(isScalable)) <= 0) return false;
       return true;
     });
     for (var i = 0; i < heads.length; i++) {
@@ -459,7 +471,7 @@
           return;
         }
         if (!plan.lines.length) break;
-        say('Holding ' + work.label + ' at ' + money(work.target) + ' (was ' + money(work.total) + ')\u2026');
+        say('Holding ' + work.label + ' at ' + money(work.goal) + ' (was ' + money(work.total) + ')\u2026');
         setWorking(true); hid = true;
         await applyPlan(inst, tree, plan.lines, function (t) { say(work.label + ': ' + t); });
         await sleep(600);
