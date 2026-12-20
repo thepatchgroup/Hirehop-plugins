@@ -19,6 +19,10 @@
  *    the locked price (overwriting any old figure) unless you typed a different one.
  *  - The job lock (tick Job Price Locked? in the job's Edit box) simply locks every
  *    priced heading at its current total; untick it to unlock every heading.
+ *  - "Re-lock at current prices" accepts the new totals as the locked prices. It only
+ *    touches headings that are off their price (plus new headings while the job lock
+ *    is on), then updates the job's locked total in one save.
+ *  - The Job tab shows the lock status with Lock / Unlock / Re-lock / Apply buttons.
  *
  * Header items
  *  1. Heading price lock (per heading, native heading edit box)
@@ -275,6 +279,10 @@
     var err = takeErrorDialog();
     try { if (inst.autopull_dlg.dialog('isOpen')) inst.autopull_dlg.dialog('close'); } catch (e1) { /* ignore */ }
     try { if (inst.item_edit_dlg.dialog('isOpen')) inst.item_edit_dlg.dialog('close'); } catch (e2) { /* ignore */ }
+    try {
+      var jobBox = $('#edit_dialog').data('customJob_edit');
+      if (jobBox && jobBox.element.dialog('isOpen')) jobBox.element.dialog('close');
+    } catch (e3) { /* ignore */ }
     if (err && /too many|transactions|rate/i.test(err)) {
       inst.__spl_cooldownUntil = Date.now() + COOLDOWN_MS;
       var e = new Error('HireHop asked us to slow down (\u201C' + err + '\u201D). Press Apply price locks again in a couple of minutes.');
@@ -407,18 +415,32 @@
     return bar;
   }
 
-  function showBar(inst, text, kind, withButton) {
+  var COLOURS = { info: ['#eef5ff', '#7aa7e0'], ok: ['#effaf0', '#7bc47f'], warn: ['#fff3e0', '#e0a050'], error: ['#fdecea', '#e07070'] };
+
+  var BUTTONS = {
+    apply: ['Apply price locks', 'Pull the prices back to the locked prices', function (inst) { runCheck(inst); }],
+    relock: ['Re-lock at current prices', 'Accept the current prices as the new locked prices', function (inst) { relock(inst); }],
+    lock: ['Lock job at current prices', 'Lock the job (and every heading) at the prices as they are now', function (inst) { relock(inst, { jobOn: true }); }],
+    unlock: ['Unlock job', 'Unlock the job and every heading', function (inst) { unlockJob(inst); }]
+  };
+
+  function addButton(host, inst, name) {
+    var b = BUTTONS[name];
+    $('<button type="button" class="spl_btn">').text(b[0]).attr('title', b[1])
+      .css({ marginLeft: '10px', padding: '1px 8px', cursor: 'pointer' })
+      .on('click', function () { b[2](inst); })
+      .appendTo(host);
+  }
+
+  // buttons: true (just Apply, used for errors) or a list such as ['apply', 'relock'].
+  function showBar(inst, text, kind, buttons) {
+    inst.__spl_view = { text: text || '', kind: kind || 'info' };
     var bar = inst.__spl_bar;
     if (!bar || !bar.length || !$.contains(document, bar[0])) bar = inst.__spl_bar = createBar(inst);
-    var colours = { info: ['#eef5ff', '#7aa7e0'], ok: ['#effaf0', '#7bc47f'], warn: ['#fff3e0', '#e0a050'], error: ['#fdecea', '#e07070'] };
-    var c = colours[kind || 'info'];
+    var c = COLOURS[kind || 'info'];
     bar.css({ background: c[0], borderColor: c[1] }).text(text).toggle(!!text);
-    if (withButton) {
-      $('<button type="button" class="spl_apply">Apply price locks</button>')
-        .css({ marginLeft: '10px', padding: '1px 8px', cursor: 'pointer' })
-        .on('click', function () { runCheck(inst); })
-        .appendTo(bar);
-    }
+    if (buttons === true) buttons = ['apply'];
+    (buttons || []).forEach(function (name) { addButton(bar, inst, name); });
   }
 
   function idleSummary(inst, tree) {
@@ -519,6 +541,115 @@
     }
   }
 
+  // HireHop asked us to slow down recently: say so and stop.
+  function cooling(inst) {
+    if (!inst.__spl_cooldownUntil || Date.now() >= inst.__spl_cooldownUntil) return false;
+    var mins = Math.ceil((inst.__spl_cooldownUntil - Date.now()) / 60000);
+    showBar(inst, '\uD83D\uDD12 HireHop asked us to slow down. Try again in about ' + mins + ' minute' + (mins === 1 ? '' : 's') + '.', 'warn', true);
+    return true;
+  }
+
+  // Saves the job's lock fields through the job's own Edit box (kept invisible).
+  async function saveJobFields(inst, on, amount) {
+    var je = $('#edit_dialog').data('customJob_edit');
+    if (!je) failWith('could not find the job Edit box', inst);
+    $('#edit_btn').first().trigger('click');
+    var open = await waitFor(function () { return je.element.dialog('isOpen'); }, 6000);
+    if (!open) failWith('could not open the job Edit box', inst);
+    await sleep(500);
+    var cf = je.element.data('custom_fields') || {};
+    cf[F.JLOCK] = { type: 'boolean', value: on ? '1' : '0' };
+    if (on) {
+      cf[F.JAMT] = { type: 'money', value: amount.toFixed(2) };
+      var when = stamp('job', F.JTIME);
+      if (when) cf[F.JTIME] = when;
+    }
+    je.element.data('custom_fields', cf);
+    je.save_job_form();
+    var closed = await waitFor(function () { return !je.element.dialog('isOpen'); }, 20000);
+    if (!closed) failWith('saving the job did not finish', inst);
+    await sleep(STEP_DELAY_MS);
+  }
+
+  // Accept the current prices as the locked prices. Only headings that are off
+  // their price (and new headings while the job is locked) are saved.
+  async function relock(inst, opts) {
+    if (inst.__spl_busy) return;
+    var tree = inst.items_to_supply_tree.jstree(true);
+    if (!tree || cooling(inst)) return;
+    opts = opts || {};
+    inst.__spl_busy = true;
+    var hid = false;
+    var say = function (t) { showBar(inst, '\uD83D\uDD12 ' + t, 'info'); };
+    try {
+      setWorking(true); hid = true;
+      if (inst.__spl_jobSeen !== undefined && inst.__spl_jobSeen !== jobLockInfo(inst).locked) {
+        await syncJobLock(inst, tree, say);
+        await sleep(600);
+      }
+      var job = jobLockInfo(inst);
+      var jobOn = job.locked || !!opts.jobOn;
+      var todo = [];
+      headingNodes(tree).forEach(function (h) {
+        var info = headingLockInfo(h);
+        var atoms = headingAtoms(inst, tree, h);
+        var total = sumAtoms(inst, atoms);
+        if (info.locked) {
+          if (Math.abs(total - info.amount) >= TOLERANCE) todo.push({ head: h, amount: total });
+        } else if (jobOn && sumAtoms(inst, atoms.filter(isScalable)) > 0) {
+          todo.push({ head: h, amount: total });
+        }
+      });
+      for (var i = 0; i < todo.length; i++) {
+        say('Re-locking ' + todo[i].head.data.title + ' at ' + money(todo[i].amount) + ' (' + (i + 1) + ' of ' + todo.length + ')\u2026');
+        inst.__spl_force = { id: todo[i].head.id, amount: todo[i].amount };
+        try { await setHeadingLock(inst, tree, todo[i].head, true); } finally { inst.__spl_force = null; }
+      }
+      if (jobOn) {
+        var jobTotal = sumAtoms(inst, allAtoms(inst, tree));
+        if (!job.locked || todo.length || Math.abs(jobTotal - job.amount) >= TOLERANCE) {
+          say('Re-locking the job at ' + money(jobTotal) + '\u2026');
+          await saveJobFields(inst, true, jobTotal);
+          await waitFor(function () { return jobLockInfo(inst).locked; }, 5000);
+          inst.__spl_jobSeen = true;
+        }
+      }
+      var s = idleSummary(inst, tree);
+      showBar(inst, todo.length || jobOn ? s : '\uD83D\uDD12 Nothing to re-lock: every locked heading is already at its locked price.', s ? 'ok' : 'info');
+    } catch (e) {
+      showBar(inst, '\uD83D\uDD12 Re-lock stopped: ' + (e && e.message ? e.message : e), e && e.cooldown ? 'warn' : 'error', true);
+      if (window.console) console.error('[supply-price-lock]', e);
+    } finally {
+      if (hid) setWorking(false);
+      inst.__spl_force = null;
+      inst.__spl_busy = false;
+    }
+  }
+
+  // Unlock the job; the check that follows then unlocks every heading.
+  async function unlockJob(inst) {
+    if (inst.__spl_busy) return;
+    var tree = inst.items_to_supply_tree.jstree(true);
+    if (!tree || cooling(inst)) return;
+    inst.__spl_busy = true;
+    var hid = false;
+    var ok = false;
+    try {
+      setWorking(true); hid = true;
+      showBar(inst, '\uD83D\uDD12 Unlocking the job\u2026', 'info');
+      await saveJobFields(inst, false);
+      await waitFor(function () { return !jobLockInfo(inst).locked; }, 5000);
+      ok = true;
+    } catch (e) {
+      showBar(inst, '\uD83D\uDD12 Unlock stopped: ' + (e && e.message ? e.message : e), e && e.cooldown ? 'warn' : 'error', true);
+      if (window.console) console.error('[supply-price-lock]', e);
+    } finally {
+      if (hid) setWorking(false);
+      inst.__spl_busy = false;
+    }
+    if (ok) await runCheck(inst);
+  }
+
   // What is currently off its locked price (or waiting on the job lock)?
   function pendingSummary(inst, tree) {
     var off = [];
@@ -530,8 +661,20 @@
         off.push(h.data.title + ' (now ' + money(total) + ', locked ' + money(info.amount) + ')');
       }
     });
-    var jobPending = inst.__spl_jobSeen !== undefined && inst.__spl_jobSeen !== jobLockInfo(inst).locked;
-    return { off: off, jobPending: jobPending };
+    var job = jobLockInfo(inst);
+    var jobPending = inst.__spl_jobSeen !== undefined && inst.__spl_jobSeen !== job.locked;
+    // New headings added while the job is locked have no locked price yet.
+    var fresh = [];
+    var jobOff = null;
+    if (job.locked && !jobPending) {
+      headingNodes(tree).forEach(function (h) {
+        if (headingLockInfo(h).locked) return;
+        if (sumAtoms(inst, headingAtoms(inst, tree, h).filter(isScalable)) > 0) fresh.push(h.data.title);
+      });
+      var jobTotal = sumAtoms(inst, allAtoms(inst, tree));
+      if (Math.abs(jobTotal - job.amount) >= TOLERANCE) jobOff = { total: jobTotal, amount: job.amount };
+    }
+    return { off: off, jobPending: jobPending, fresh: fresh, jobOff: jobOff };
   }
 
   function refreshStatus(inst) {
@@ -540,13 +683,18 @@
     if (!tree) return;
     if (inst.__spl_jobSeen === undefined) inst.__spl_jobSeen = jobLockInfo(inst).locked;
     var p = pendingSummary(inst, tree);
-    if (p.off.length || p.jobPending) {
+    if (p.off.length || p.jobPending || p.fresh.length || p.jobOff) {
       var msg = [];
       if (p.jobPending) {
         msg.push(jobLockInfo(inst).locked ? 'Job price lock is on, so every heading will be locked' : 'Job price lock is off, so every heading will be unlocked');
       }
       if (p.off.length) msg.push('Off the locked price: ' + p.off.join('; '));
-      showBar(inst, '\uD83D\uDD12 ' + msg.join('. ') + '.', 'warn', true);
+      if (p.fresh.length) msg.push('Not locked yet: ' + p.fresh.join(', '));
+      if (p.jobOff) msg.push('Job total is ' + money(p.jobOff.total) + ' (locked ' + money(p.jobOff.amount) + ')');
+      var btns = [];
+      if (p.off.length || p.jobPending) btns.push('apply');
+      if (p.off.length || p.fresh.length || p.jobOff) btns.push('relock');
+      showBar(inst, '\uD83D\uDD12 ' + msg.join('. ') + '.', 'warn', btns);
     } else {
       var s = idleSummary(inst, tree);
       showBar(inst, s, s ? 'ok' : 'info');
@@ -590,6 +738,69 @@
       }).attr('title', (off ? 'Locked price ' + money(info.amount) + ' - waiting to adjust' : 'Price locked at ' + money(info.amount)) +
         (niceTime(cfValue(h.data, F.TIME)) ? ' (locked ' + niceTime(cfValue(h.data, F.TIME)) + ')' : '')).text(text);
     });
+  }
+
+  // ------------------------------------------------------------ Job tab status
+
+  // A status line under the Job tab's custom fields, with the lock buttons.
+  function renderJobPanel() {
+    var $cell = $('#cutom_fields_cell');   // (sic) HireHop's own spelling
+    var inst = null;
+    $('.custom_itemsFrame').each(function () {
+      var i = $(this).data('customItems');
+      if (i && i.__spl_patched && !inst) inst = i;
+    });
+    if (!$cell.length || !inst) { $('#spl_job_panel').remove(); return; }
+    if (!$cell.is(':visible')) return;
+    var tree = inst.items_to_supply_tree && inst.items_to_supply_tree.jstree(true);
+    if (!tree) return;
+
+    var job = jobLockInfo(inst);
+    var cf = jobCustomFields(inst) || {};
+    var when = cf[F.JTIME] ? niceTime(cf[F.JTIME].value) : '';
+    var nLocked = headingNodes(tree).filter(function (h) { return headingLockInfo(h).locked; }).length;
+    var busy = !!inst.__spl_busy;
+    var head, detail = '', kind, btns = [];
+
+    if (busy) {
+      head = (inst.__spl_view && inst.__spl_view.text) || 'Working\u2026';
+      kind = 'info';
+    } else {
+      var p = pendingSummary(inst, tree);
+      if (job.locked) {
+        head = '\uD83D\uDD12 Job price locked at ' + money(job.amount) + (when ? ' (locked ' + when + ')' : '');
+      } else {
+        head = '\uD83D\uDD13 Job price not locked' + (nLocked ? ' (' + nLocked + ' heading' + (nLocked === 1 ? '' : 's') + ' locked individually)' : '');
+      }
+      var bits = [];
+      if (p.jobPending) bits.push(job.locked ? 'every heading will be locked' : 'every heading will be unlocked');
+      if (p.off.length) bits.push('Off the locked price: ' + p.off.join('; '));
+      if (p.fresh.length) bits.push('Not locked yet: ' + p.fresh.join(', '));
+      if (p.jobOff) bits.push('Job total is now ' + money(p.jobOff.total));
+      var pending = p.off.length || p.jobPending || p.fresh.length || p.jobOff;
+      detail = bits.length ? bits.join('. ') + '.' : (job.locked || nLocked ? 'Every locked heading is at its locked price.' : '');
+      kind = pending ? 'warn' : (job.locked || nLocked ? 'ok' : 'info');
+      if (p.off.length || p.jobPending) btns.push('apply');
+      if (p.off.length || p.fresh.length || p.jobOff) btns.push('relock');
+      btns.push(job.locked ? 'unlock' : 'lock');
+    }
+
+    var sig = [head, detail, kind, btns.join(','), busy].join('|');
+    var $p = $('#spl_job_panel');
+    if ($p.length && $.contains(document, $p[0]) && $p.data('sig') === sig) return;
+    if (!$p.length || !$.contains(document, $p[0])) $p = $('<div id="spl_job_panel">').appendTo($cell);
+    var c = COLOURS[kind];
+    $p.empty().css({
+      margin: '6px 4px', padding: '6px 10px', borderRadius: '4px', fontSize: '12px',
+      border: '1px solid ' + c[1], background: c[0], color: '#333'
+    }).data('sig', sig);
+    $('<b>').text(head).appendTo($p);
+    if (detail) $('<div>').css({ marginTop: '2px' }).text(detail).appendTo($p);
+    if (btns.length) {
+      var $row = $('<div>').css({ marginTop: '5px' }).appendTo($p);
+      btns.forEach(function (name) { addButton($row, inst, name); });
+      $row.children().first().css('marginLeft', 0);
+    }
   }
 
   // -------------------------------------------------------------- patching
@@ -636,7 +847,11 @@
           var amtField = params.custom_fields[F.AMT];
           var amtNow = amtField ? num(amtField.value) : 0;
           var changed = false;
-          if (lockNow && !snap.locked && Math.abs(amtNow - snap.amount) < TOLERANCE) {
+          var force = inst.__spl_force;
+          if (lockNow && force && force.id === snap.id) {
+            params.custom_fields[F.AMT] = { type: 'money', value: force.amount.toFixed(2) };
+            changed = true;   // Re-lock at current prices
+          } else if (lockNow && !snap.locked && Math.abs(amtNow - snap.amount) < TOLERANCE) {
             var tree = inst.items_to_supply_tree.jstree(true);
             var head = tree.get_node(snap.id);
             var total = sumAtoms(inst, headingAtoms(inst, tree, head));
@@ -694,6 +909,7 @@
 
   function scan() {
     patchJobEdit();
+    try { renderJobPanel(); } catch (e) { if (window.console) console.error('[supply-price-lock]', e); }
     $('.custom_itemsFrame').each(function () {
       var inst = $(this).data('customItems');
       if (!inst || !inst.items_to_supply_tree || inst.__spl_patched) return;
