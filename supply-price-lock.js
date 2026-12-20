@@ -1,0 +1,657 @@
+/*
+ * HireHop plugin: Supply list price lock
+ * Patch Productions
+ *
+ * Lets a heading (and, optionally, the whole job) hold a confirmed price while
+ * kit is added, swapped, deleted or edited on the Supplying tab.
+ *
+ * How it works
+ *  - Lock state lives in custom fields (create these in HireHop settings):
+ *      Heading fields: price_lock (Yes or no), price_lock_amount (Money)
+ *      Job fields:     job_price_lock (Yes or no), job_price_lock_amount (Money)
+ *  - Make as many changes as you like. A bar above the supply list shows which
+ *    locked headings are off their price; press Apply price locks and every priced
+ *    line in each of those headings is scaled by the same factor (list prices untouched, so it shows up as a discount) until the
+ *    total matches. Kit contents are adjusted too (via HireHop's own Autopull save).
+ *  - Ticking "Price Locked?" on a heading records the heading's current total as
+ *    the locked price (overwriting any old figure) unless you typed a different one.
+ *  - The job lock (tick Job Price Locked? in the job's Edit box) simply locks every
+ *    priced heading at its current total; untick it to unlock every heading.
+ *
+ * Header items
+ *  1. Heading price lock (per heading, native heading edit box)
+ *  2. Job price lock (reads job_price_lock / job_price_lock_amount)
+ *  3. Status bar above the supply list, plus a lock badge on each locked heading row
+ */
+(function () {
+  'use strict';
+
+  if (window.__supplyPriceLockLoaded) return;
+  window.__supplyPriceLockLoaded = true;
+
+  var $ = window.jQuery;
+  if (!$) return;
+
+  var F = {
+    LOCK: 'price_lock',
+    AMT: 'price_lock_amount',
+    JLOCK: 'job_price_lock',
+    JAMT: 'job_price_lock_amount'
+  };
+
+  var SCAN_INTERVAL_MS = 1500;
+  var CHECK_DELAY_MS = 1500;
+  // HireHop allows about 60 requests a minute per user; each price change is
+  // roughly two requests (save + total), so pace the steps to stay under that.
+  var STEP_DELAY_MS = 2500;
+  var TOLERANCE = 0.005;
+  var MAX_PASSES = 6;
+  var COOLDOWN_MS = 150000; // after a HireHop "too many transactions" warning
+
+  // ---------------------------------------------------------------- helpers
+
+  function num(v) {
+    var n = parseFloat(String(v).replace(/,/g, ''));
+    return isNaN(n) ? 0 : n;
+  }
+
+  function intval0(v) {
+    var n = parseInt(v, 10);
+    return isNaN(n) ? 0 : n;
+  }
+
+  function round2(v) {
+    return Math.round(v * 100) / 100;
+  }
+
+  function isTrue(v) {
+    return v === true || v === 1 || v === '1' || v === 'true';
+  }
+
+  function sleep(ms) {
+    return new Promise(function (r) { setTimeout(r, ms); });
+  }
+
+  function waitFor(cond, timeout, interval) {
+    timeout = timeout || 12000;
+    interval = interval || 150;
+    return new Promise(function (resolve) {
+      var start = Date.now();
+      (function tick() {
+        var ok = false;
+        try { ok = cond(); } catch (e) { ok = false; }
+        if (ok) return resolve(true);
+        if (Date.now() - start > timeout) return resolve(false);
+        setTimeout(tick, interval);
+      })();
+    });
+  }
+
+  function money(v) {
+    return '\u00A3' + round2(v).toLocaleString('en-GB', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  }
+
+  function cfValue(data, name) {
+    var cf = data && data.CUSTOM_FIELDS;
+    if (!cf || typeof cf !== 'object' || !cf[name]) return null;
+    return cf[name].value;
+  }
+
+  // -------------------------------------------------------------- tree reads
+
+  function nodeData(tree, id) {
+    var n = tree.get_node(id);
+    return n && n.data ? n.data : null;
+  }
+
+  function nearestHeading(tree, node) {
+    var p = node.parent;
+    while (p && p !== '#') {
+      var pn = tree.get_node(p);
+      if (pn && pn.data && pn.data.kind === 0) return pn;
+      p = pn ? pn.parent : null;
+    }
+    return null;
+  }
+
+  function nearestStockOwner(tree, node) {
+    var p = node.parent;
+    while (p && p !== '#') {
+      var pn = tree.get_node(p);
+      if (pn && pn.type === 'stock') return pn;
+      p = pn ? pn.parent : null;
+    }
+    return null;
+  }
+
+  // Priced lines that count towards a heading's own total (sub-headings are
+  // excluded, matching what HireHop shows on the heading row).
+  function headingAtoms(inst, tree, headNode) {
+    var atoms = [];
+    (function walk(node) {
+      (node.children || []).forEach(function (cid) {
+        var c = tree.get_node(cid);
+        if (!c || !c.data) return;
+        var k = c.data.kind;
+        if (k === 0) return;                 // sub-heading: its own lock/total
+        if (k !== 5 && k !== 6) atoms.push(c);
+        walk(c);
+      });
+    })(headNode);
+    return atoms;
+  }
+
+  // Every priced line in the job, with the heading it belongs to (or null).
+  function allAtoms(inst, tree) {
+    var atoms = [];
+    (function walk(node) {
+      (node.children || []).forEach(function (cid) {
+        var c = tree.get_node(cid);
+        if (!c || !c.data) return;
+        var k = c.data.kind;
+        if (k !== 0 && k !== 5 && k !== 6) atoms.push(c);
+        walk(c);
+      });
+    })(tree.get_node('#'));
+    return atoms;
+  }
+
+  function atomPrice(inst, node) {
+    return inst.get_item_price(node.data) || 0;
+  }
+
+  function sumAtoms(inst, atoms) {
+    var t = 0;
+    atoms.forEach(function (a) { t += atomPrice(inst, a); });
+    return round2(t);
+  }
+
+  function headingNodes(tree) {
+    return tree.get_json('#', { flat: true })
+      .map(function (j) { return tree.get_node(j.id); })
+      .filter(function (n) { return n && n.data && n.data.kind === 0; });
+  }
+
+  function headingLockInfo(node) {
+    return {
+      locked: isTrue(cfValue(node.data, F.LOCK)),
+      amount: num(cfValue(node.data, F.AMT))
+    };
+  }
+
+  // The page keeps window.job_data up to date after the job is saved.
+  function jobCustomFields(inst) {
+    if (window.job_data && window.job_data.CUSTOM_FIELDS) return window.job_data.CUSTOM_FIELDS;
+    if (inst.options.job_data && inst.options.job_data.CUSTOM_FIELDS) return inst.options.job_data.CUSTOM_FIELDS;
+    return null;
+  }
+
+  function jobLockInfo(inst) {
+    var cf = jobCustomFields(inst);
+    if (!cf) return { locked: false, amount: 0 };
+    return {
+      locked: !!cf[F.JLOCK] && isTrue(cf[F.JLOCK].value),
+      amount: cf[F.JAMT] ? num(cf[F.JAMT].value) : 0
+    };
+  }
+
+  // ------------------------------------------------------------ scaling maths
+
+  // Returns new line totals (display currency) so the atoms add up to target.
+  function scalePlan(inst, atoms, target) {
+    var priced = atoms.filter(function (a) { return atomPrice(inst, a) > 0; });
+    var total = sumAtoms(inst, priced);
+    if (!priced.length || total <= 0) return { error: 'no priced lines to adjust' };
+    if (target <= 0) return { error: 'locked price is zero or negative' };
+    var factor = target / total;
+    var lines = priced.map(function (a) {
+      var old = atomPrice(inst, a);
+      return { node: a, old: old, next: round2(old * factor) };
+    });
+    var sum = 0;
+    lines.forEach(function (l) { sum += l.next; });
+    var rem = round2(target - sum);
+    if (Math.abs(rem) >= TOLERANCE) {
+      var biggest = lines.reduce(function (b, l) { return l.old > b.old ? l : b; }, lines[0]);
+      biggest.next = round2(biggest.next + rem);
+    }
+    lines = lines.filter(function (l) { return Math.abs(l.next - l.old) >= TOLERANCE; });
+    return { lines: lines, factor: factor };
+  }
+
+  // ---------------------------------------------------------- applying prices
+
+  // HireHop shows failures in an "Error" dialog. While we work with dialogs
+  // hidden, look for one, read it, close it and turn it into an Error.
+  function takeErrorDialog() {
+    var found = null;
+    $('.ui-dialog').each(function () {
+      var $d = $(this);
+      if ($d.css('display') === 'none') return;
+      var title = $d.find('.ui-dialog-title').first().text();
+      if (/error|warning/i.test(title)) {
+        found = $.trim($d.find('.ui-dialog-content').first().text());
+        $d.find('.ui-dialog-titlebar-close').first().click();
+      }
+    });
+    return found;
+  }
+
+  function failWith(what, inst) {
+    var err = takeErrorDialog();
+    try { if (inst.autopull_dlg.dialog('isOpen')) inst.autopull_dlg.dialog('close'); } catch (e1) { /* ignore */ }
+    try { if (inst.item_edit_dlg.dialog('isOpen')) inst.item_edit_dlg.dialog('close'); } catch (e2) { /* ignore */ }
+    if (err && /too many|transactions|rate/i.test(err)) {
+      inst.__spl_cooldownUntil = Date.now() + COOLDOWN_MS;
+      var e = new Error('HireHop asked us to slow down (\u201C' + err + '\u201D). Press Apply price locks again in a couple of minutes.');
+      e.cooldown = true;
+      throw e;
+    }
+    throw new Error(what + (err ? ' (HireHop said: ' + err + ')' : ''));
+  }
+
+  async function applyDirect(inst, tree, line) {
+    tree.deselect_all(true);
+    tree.select_node(line.node.id, true);
+    inst.edit_item();
+    var open = await waitFor(function () { return inst.item_edit_dlg.dialog('isOpen'); }, 5000);
+    if (!open) failWith('could not open the edit box for ' + line.node.data.title, inst);
+    inst.price.val(line.next.toFixed(2)).trigger('change');
+    await sleep(200);
+    inst.save_item();
+    var closed = await waitFor(function () { return !inst.item_edit_dlg.dialog('isOpen'); }, 20000);
+    if (!closed) failWith('saving ' + line.node.data.title + ' did not finish', inst);
+    await sleep(STEP_DELAY_MS);
+  }
+
+  async function applyKit(inst, tree, ownerKey, lines) {
+    var first = lines[0].node;
+    tree.deselect_all(true);
+    tree.select_node(first.id, true);
+    inst.edit_item();
+    var ready = await waitFor(function () {
+      if (!inst.autopull_dlg || !inst.autopull_dlg.dialog('isOpen')) return false;
+      var g = inst.autopull_grid;
+      return g && g.hasClass('pq-grid') && (g.pqGrid('option', 'dataModel.data') || []).length > 0;
+    }, 20000);
+    if (!ready) failWith('could not open the kit box for ' + first.data.title, inst);
+    await sleep(400);
+    var rows = inst.autopull_grid.pqGrid('option', 'dataModel.data');
+    var wanted = {};
+    lines.forEach(function (l) { wanted[String(l.node.data.ID)] = l.next; });
+    var hit = 0;
+    rows.forEach(function (rd) {
+      if (rd._rowType !== 'item') return;
+      // Never let a price change add kit items that are not on the job.
+      if (rd.PROMPT != 2 && intval0(rd.CHECKED) === 1 && !(rd.ITEM_ID && tree.get_node('c' + rd.ITEM_ID))) rd.CHECKED = 0;
+      var key = String(rd.ITEM_ID);
+      if (wanted[key] === undefined) return;
+      var next = wanted[key];
+      rd._price_disp = next.toFixed(2);
+      var unit = parseFloat(rd._unit_price_disp);
+      var disc = window.calculate_discount(parseFloat(rd.QTY), unit, next);
+      rd._discount_disp = disc;
+      hit++;
+    });
+    if (hit !== lines.length) {
+      inst.autopull_dlg.dialog('close');
+      throw new Error('kit "' + (ownerKey || '') + '" did not list every line I needed (' + hit + ' of ' + lines.length + ')');
+    }
+    inst.autopull_save();
+    var closed = await waitFor(function () { return !inst.autopull_dlg.dialog('isOpen'); }, 25000);
+    if (!closed) failWith('saving the kit did not finish', inst);
+    await sleep(STEP_DELAY_MS);
+  }
+
+  async function applyPlan(inst, tree, lines, say) {
+    var direct = [];
+    var kits = {};
+    lines.forEach(function (l) {
+      if (String(l.node.type).indexOf('pull_') === 0) {
+        var owner = nearestStockOwner(tree, l.node);
+        var key = owner ? owner.id : 'none';
+        (kits[key] = kits[key] || []).push(l);
+      } else {
+        direct.push(l);
+      }
+    });
+    var kitKeys = Object.keys(kits);
+    var steps = direct.length + kitKeys.length, done = 0;
+    for (var i = 0; i < direct.length; i++) {
+      say('Adjusting prices (' + (++done) + ' of ' + steps + ')\u2026');
+      await applyDirect(inst, tree, direct[i]);
+    }
+    for (var k = 0; k < kitKeys.length; k++) {
+      say('Adjusting prices (' + (++done) + ' of ' + steps + ')\u2026');
+      var owner = tree.get_node(kitKeys[k]);
+      await applyKit(inst, tree, owner && owner.data ? owner.data.title : kitKeys[k], kits[kitKeys[k]]);
+    }
+  }
+
+  // ------------------------------------------------------------- the checker
+
+  function findWork(inst, tree) {
+    var heads = headingNodes(tree);
+    var work = null;
+
+    // 1. locked headings
+    for (var i = 0; i < heads.length; i++) {
+      var info = headingLockInfo(heads[i]);
+      if (!info.locked) continue;
+      var atoms = headingAtoms(inst, tree, heads[i]);
+      var total = sumAtoms(inst, atoms);
+      if (!work && Math.abs(total - info.amount) >= TOLERANCE) {
+        work = { label: heads[i].data.title, atoms: atoms, target: info.amount, total: total };
+      }
+    }
+    if (work) return work;
+
+    return null;
+  }
+
+  // While adjusting, HireHop's own edit boxes are used behind the scenes;
+  // keep them invisible so nothing flashes on screen.
+  function setWorking(on) {
+    if (!document.getElementById('spl_style')) {
+      var st = document.createElement('style');
+      st.id = 'spl_style';
+      st.textContent = 'body.spl_working .ui-dialog, body.spl_working .ui-widget-overlay { visibility: hidden !important; }';
+      document.head.appendChild(st);
+    }
+    document.body.classList.toggle('spl_working', !!on);
+  }
+
+  function createBar(inst) {
+    var bar = $('<div class="spl_bar">').css({
+      margin: '4px 0', padding: '4px 8px', borderRadius: '4px', fontSize: '12px',
+      display: 'none', border: '1px solid #c9c9c9', background: '#f4f4f4'
+    });
+    var host = inst.element;
+    host.prepend(bar);
+    return bar;
+  }
+
+  function showBar(inst, text, kind, withButton) {
+    var bar = inst.__spl_bar;
+    if (!bar || !bar.length || !$.contains(document, bar[0])) bar = inst.__spl_bar = createBar(inst);
+    var colours = { info: ['#eef5ff', '#7aa7e0'], ok: ['#effaf0', '#7bc47f'], warn: ['#fff3e0', '#e0a050'], error: ['#fdecea', '#e07070'] };
+    var c = colours[kind || 'info'];
+    bar.css({ background: c[0], borderColor: c[1] }).text(text).toggle(!!text);
+    if (withButton) {
+      $('<button type="button" class="spl_apply">Apply price locks</button>')
+        .css({ marginLeft: '10px', padding: '1px 8px', cursor: 'pointer' })
+        .on('click', function () { runCheck(inst); })
+        .appendTo(bar);
+    }
+  }
+
+  function idleSummary(inst, tree) {
+    var parts = [];
+    headingNodes(tree).forEach(function (h) {
+      var i = headingLockInfo(h);
+      if (i.locked) parts.push(h.data.title + ' ' + money(i.amount));
+    });
+    var job = jobLockInfo(inst);
+    if (job.locked) parts.push('Job ' + money(job.amount));
+    if (!parts.length) return '';
+    return '\uD83D\uDD12 Price locked: ' + parts.join(' \u00B7 ');
+  }
+
+  // The job lock is simply "lock every heading" / "unlock every heading".
+  async function syncJobLock(inst, tree, say) {
+    var job = jobLockInfo(inst);
+    if (inst.__spl_jobSeen === undefined) { inst.__spl_jobSeen = job.locked; return; }
+    if (inst.__spl_jobSeen === job.locked) return;
+    inst.__spl_jobSeen = job.locked;
+    var heads = headingNodes(tree).filter(function (h) {
+      var info = headingLockInfo(h);
+      if (info.locked === job.locked) return false;
+      // Nothing to hold on an empty or unpriced heading.
+      if (job.locked && sumAtoms(inst, headingAtoms(inst, tree, h)) <= 0) return false;
+      return true;
+    });
+    for (var i = 0; i < heads.length; i++) {
+      say((job.locked ? 'Locking' : 'Unlocking') + ' headings (' + (i + 1) + ' of ' + heads.length + ')\u2026');
+      await setHeadingLock(inst, tree, heads[i], job.locked);
+    }
+  }
+
+  async function setHeadingLock(inst, tree, head, on) {
+    tree.deselect_all(true);
+    tree.select_node(head.id, true);
+    inst.edit_item();
+    var open = await waitFor(function () { return inst.item_edit_dlg.dialog('isOpen'); }, 5000);
+    if (!open) failWith('could not open the heading box for ' + head.data.title, inst);
+    // The heading box has one tick box (Price Locked?); the amount is filled
+    // in by save_item_params when a lock is switched on.
+    inst.custom_fields_heading_container.find('input[type=checkbox]').first().prop('checked', !!on).trigger('change');
+    await sleep(200);
+    inst.save_item();
+    var closed = await waitFor(function () { return !inst.item_edit_dlg.dialog('isOpen'); }, 20000);
+    if (!closed) failWith('saving the heading ' + head.data.title + ' did not finish', inst);
+    await sleep(STEP_DELAY_MS);
+  }
+
+  async function runCheck(inst) {
+    if (inst.__spl_busy) return;
+    var tree = inst.items_to_supply_tree.jstree(true);
+    if (!tree) return;
+    if (inst.__spl_cooldownUntil && Date.now() < inst.__spl_cooldownUntil) {
+      var mins = Math.ceil((inst.__spl_cooldownUntil - Date.now()) / 60000);
+      showBar(inst, '\uD83D\uDD12 HireHop asked us to slow down. Try again in about ' + mins + ' minute' + (mins === 1 ? '' : 's') + '.', 'warn', true);
+      return;
+    }
+    inst.__spl_busy = true;
+    var hid = false;
+    var say = function (t) { showBar(inst, '\uD83D\uDD12 ' + t, 'info'); };
+    try {
+      if (inst.__spl_jobSeen === undefined || inst.__spl_jobSeen !== jobLockInfo(inst).locked) {
+        if (inst.__spl_jobSeen !== undefined) { setWorking(true); hid = true; }
+        await syncJobLock(inst, tree, say);
+        await sleep(600);
+      }
+      for (var pass = 0; pass < MAX_PASSES; pass++) {
+        var work = findWork(inst, tree);
+        if (!work) break;
+        var plan = scalePlan(inst, work.atoms, work.target);
+        if (plan.error) {
+          showBar(inst, '\uD83D\uDD12 Can\u2019t hold the price for ' + work.label + ': ' + plan.error + '.', 'warn');
+          return;
+        }
+        if (!plan.lines.length) break;
+        say('Holding ' + work.label + ' at ' + money(work.target) + ' (was ' + money(work.total) + ')\u2026');
+        setWorking(true); hid = true;
+        await applyPlan(inst, tree, plan.lines, function (t) { say(work.label + ': ' + t); });
+        await sleep(600);
+        if (pass === MAX_PASSES - 1) {
+          showBar(inst, '\uD83D\uDD12 ' + work.label + ' is still not at the locked price after ' + MAX_PASSES + ' tries.', 'warn');
+          return;
+        }
+      }
+      var s = idleSummary(inst, tree);
+      showBar(inst, s, s ? 'ok' : 'info');
+    } catch (e) {
+      showBar(inst, '\uD83D\uDD12 Price lock stopped: ' + (e && e.message ? e.message : e), e && e.cooldown ? 'warn' : 'error', true);
+      if (window.console) console.error('[supply-price-lock]', e);
+    } finally {
+      if (hid) setWorking(false);
+      inst.__spl_busy = false;
+    }
+  }
+
+  // What is currently off its locked price (or waiting on the job lock)?
+  function pendingSummary(inst, tree) {
+    var off = [];
+    headingNodes(tree).forEach(function (h) {
+      var info = headingLockInfo(h);
+      if (!info.locked) return;
+      var total = sumAtoms(inst, headingAtoms(inst, tree, h));
+      if (Math.abs(total - info.amount) >= TOLERANCE) {
+        off.push(h.data.title + ' (now ' + money(total) + ', locked ' + money(info.amount) + ')');
+      }
+    });
+    var jobPending = inst.__spl_jobSeen !== undefined && inst.__spl_jobSeen !== jobLockInfo(inst).locked;
+    return { off: off, jobPending: jobPending };
+  }
+
+  function refreshStatus(inst) {
+    if (inst.__spl_busy) return;
+    var tree = inst.items_to_supply_tree.jstree(true);
+    if (!tree) return;
+    if (inst.__spl_jobSeen === undefined) inst.__spl_jobSeen = jobLockInfo(inst).locked;
+    var p = pendingSummary(inst, tree);
+    if (p.off.length || p.jobPending) {
+      var msg = [];
+      if (p.jobPending) {
+        msg.push(jobLockInfo(inst).locked ? 'Job price lock is on, so every heading will be locked' : 'Job price lock is off, so every heading will be unlocked');
+      }
+      if (p.off.length) msg.push('Off the locked price: ' + p.off.join('; '));
+      showBar(inst, '\uD83D\uDD12 ' + msg.join('. ') + '.', 'warn', true);
+    } else {
+      var s = idleSummary(inst, tree);
+      showBar(inst, s, s ? 'ok' : 'info');
+    }
+  }
+
+  // Changes no longer trigger price adjustments by themselves: the status bar
+  // shows what is off and the Apply price locks button does the work.
+  function schedule(inst) {
+    if (inst.__spl_busy) return;
+    clearTimeout(inst.__spl_timer);
+    inst.__spl_timer = setTimeout(function () { refreshStatus(inst); }, 400);
+  }
+
+  // A small badge on each locked heading row: lock icon and the locked price.
+  // Turns red when the heading is not (yet) at that price.
+  function decorate(inst) {
+    var tree = inst.items_to_supply_tree && inst.items_to_supply_tree.jstree(true);
+    if (!tree) return;
+    headingNodes(tree).forEach(function (h) {
+      var $li = tree.get_node(h.id, true);
+      if (!$li || !$li.length) return;
+      var $a = $li.children('.jstree-anchor').first();
+      if (!$a.length) return;
+      var info = headingLockInfo(h);
+      var $old = $a.children('.spl_badge');
+      if (!info.locked) { $old.remove(); return; }
+      var total = sumAtoms(inst, headingAtoms(inst, tree, h));
+      var off = Math.abs(total - info.amount) >= TOLERANCE;
+      var text = '\uD83D\uDD12 ' + money(info.amount) + (off ? ' (now ' + money(total) + ')' : '');
+      var $b = $old.length ? $old.first() : $('<span class="spl_badge">').appendTo($a);
+      $b.css({
+        marginLeft: '10px', padding: '0 6px', borderRadius: '9px', fontSize: '11px', whiteSpace: 'nowrap',
+        border: '1px solid ' + (off ? '#e07070' : '#7bc47f'),
+        background: off ? '#fdecea' : '#effaf0',
+        color: '#333'
+      }).attr('title', off ? 'Locked price ' + money(info.amount) + ' - waiting to adjust' : 'Price locked at ' + money(info.amount)).text(text);
+    });
+  }
+
+  // -------------------------------------------------------------- patching
+
+  function patch(inst) {
+    if (inst.__spl_patched) return;
+    inst.__spl_patched = true;
+
+    // Re-check after every change HireHop makes to the list.
+    var origUHT = inst.update_headings_totals;
+    inst.update_headings_totals = function () {
+      var r = origUHT.apply(this, arguments);
+      schedule(inst);
+      setTimeout(function () { decorate(inst); }, 50);
+      return r;
+    };
+
+    // Remember what a heading looked like when its edit box opened.
+    var origEdit = inst.edit_item;
+    inst.edit_item = function () {
+      try {
+        var sel = this.items_to_supply_tree.jstree('get_selected', true);
+        if (sel.length === 1 && sel[0].data && sel[0].data.kind === 0) {
+          inst.__spl_snap = {
+            id: sel[0].id,
+            locked: isTrue(cfValue(sel[0].data, F.LOCK)),
+            amount: num(cfValue(sel[0].data, F.AMT))
+          };
+        } else {
+          inst.__spl_snap = null;
+        }
+      } catch (e) { inst.__spl_snap = null; }
+      return origEdit.apply(this, arguments);
+    };
+
+    // Ticking "Price Locked?" records the heading's current total.
+    var origSIP = inst.save_item_params;
+    inst.save_item_params = function () {
+      var params = origSIP.apply(this, arguments);
+      try {
+        var snap = inst.__spl_snap;
+        if (params && Number(params.kind) === 0 && snap && params.custom_fields && params.custom_fields[F.LOCK]) {
+          var lockNow = isTrue(params.custom_fields[F.LOCK].value);
+          var amtField = params.custom_fields[F.AMT];
+          var amtNow = amtField ? num(amtField.value) : 0;
+          if (lockNow && !snap.locked && Math.abs(amtNow - snap.amount) < TOLERANCE) {
+            var tree = inst.items_to_supply_tree.jstree(true);
+            var head = tree.get_node(snap.id);
+            var total = sumAtoms(inst, headingAtoms(inst, tree, head));
+            params.custom_fields[F.AMT] = { type: 'money', value: total.toFixed(2) };
+          }
+        }
+      } catch (e) {
+        if (window.console) console.error('[supply-price-lock]', e);
+      }
+      return params;
+    };
+
+    schedule(inst);
+  }
+
+  // Ticking "Job Price Locked?" in the job's Edit box records the job's current
+  // total (overwriting any old figure) unless a different amount was typed.
+  function patchJobEdit() {
+    var je = $.custom && $.custom.job_edit;
+    if (!je || !je.prototype || je.prototype.__spl_patched) return;
+    je.prototype.__spl_patched = true;
+    var orig = je.prototype.get_save_params;
+    je.prototype.get_save_params = function () {
+      var params = orig.apply(this, arguments);
+      try {
+        var cf = params.custom_fields;
+        if (cf && cf[F.JLOCK] && isTrue(cf[F.JLOCK].value)) {
+          var old = (this.job_data && this.job_data.CUSTOM_FIELDS) || {};
+          var wasLocked = !!old[F.JLOCK] && isTrue(old[F.JLOCK].value);
+          var oldAmt = old[F.JAMT] ? num(old[F.JAMT].value) : 0;
+          var nowAmt = cf[F.JAMT] ? num(cf[F.JAMT].value) : 0;
+          if (!wasLocked && Math.abs(nowAmt - oldAmt) < TOLERANCE) {
+            var inst = $('.custom_itemsFrame').first().data('customItems');
+            var tree = inst && inst.items_to_supply_tree && inst.items_to_supply_tree.jstree(true);
+            if (tree) cf[F.JAMT] = { type: 'money', value: sumAtoms(inst, allAtoms(inst, tree)).toFixed(2) };
+          }
+        }
+      } catch (e) {
+        if (window.console) console.error('[supply-price-lock]', e);
+      }
+      return params;
+    };
+  }
+
+  function scan() {
+    patchJobEdit();
+    $('.custom_itemsFrame').each(function () {
+      var inst = $(this).data('customItems');
+      if (!inst || !inst.items_to_supply_tree || inst.__spl_patched) return;
+      if (inst.options.doc_type !== 1 || inst.options.read_only) return;
+      if (typeof inst.update_headings_totals !== 'function') return;
+      patch(inst);
+    });
+    $('.custom_itemsFrame').each(function () {
+      var inst = $(this).data('customItems');
+      if (inst && inst.__spl_patched) decorate(inst);
+      if (inst && inst.__spl_patched && !inst.__spl_busy && inst.__spl_jobSeen !== undefined &&
+          inst.__spl_jobSeen !== jobLockInfo(inst).locked) schedule(inst);
+    });
+  }
+
+  setInterval(scan, SCAN_INTERVAL_MS);
+  scan();
+})();
