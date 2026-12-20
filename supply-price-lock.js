@@ -38,7 +38,9 @@
     LOCK: 'price_lock',
     AMT: 'price_lock_amount',
     JLOCK: 'job_price_lock',
-    JAMT: 'job_price_lock_amount'
+    JAMT: 'job_price_lock_amount',
+    TIME: 'price_lock_time',        // optional: Date and time, on headings
+    JTIME: 'job_price_lock_time'    // optional: Date and time, on the job
   };
 
   var SCAN_INTERVAL_MS = 1500;
@@ -97,6 +99,28 @@
     var cf = data && data.CUSTOM_FIELDS;
     if (!cf || typeof cf !== 'object' || !cf[name]) return null;
     return cf[name].value;
+  }
+
+  // Optional "last locked at" fields: only written if they exist in HireHop.
+  function fieldDefinition(group, name) {
+    var defs = window.user && window.user.FIELD_DEFINITIONS && window.user.FIELD_DEFINITIONS[group];
+    if (!defs) return null;
+    for (var i = 0; i < defs.length; i++) if (defs[i].NAME === name) return defs[i];
+    return null;
+  }
+
+  function stamp(group, name) {
+    var def = fieldDefinition(group, name);
+    if (!def || !window.moment) return null;
+    var data = { type: 'datetime', value: window.moment().format('YYYY-MM-DD HH:mm:ss') };
+    if (def.FORMAT) data.format = def.FORMAT;
+    return data;
+  }
+
+  function niceTime(value) {
+    if (!value || !window.moment) return '';
+    var m = window.moment(value);
+    return m.isValid() ? m.format('D MMM YYYY, HH:mm') : '';
   }
 
   // -------------------------------------------------------------- tree reads
@@ -404,7 +428,11 @@
       if (i.locked) parts.push(h.data.title + ' ' + money(i.amount));
     });
     var job = jobLockInfo(inst);
-    if (job.locked) parts.push('Job ' + money(job.amount));
+    if (job.locked) {
+      var jcf = jobCustomFields(inst);
+      var jt = jcf && jcf[F.JTIME] ? niceTime(jcf[F.JTIME].value) : '';
+      parts.push('Job ' + money(job.amount) + (jt ? ' (locked ' + jt + ')' : ''));
+    }
     if (!parts.length) return '';
     return '\uD83D\uDD12 Price locked: ' + parts.join(' \u00B7 ');
   }
@@ -559,7 +587,8 @@
         border: '1px solid ' + (off ? '#e07070' : '#7bc47f'),
         background: off ? '#fdecea' : '#effaf0',
         color: '#333'
-      }).attr('title', off ? 'Locked price ' + money(info.amount) + ' - waiting to adjust' : 'Price locked at ' + money(info.amount)).text(text);
+      }).attr('title', (off ? 'Locked price ' + money(info.amount) + ' - waiting to adjust' : 'Price locked at ' + money(info.amount)) +
+        (niceTime(cfValue(h.data, F.TIME)) ? ' (locked ' + niceTime(cfValue(h.data, F.TIME)) + ')' : '')).text(text);
     });
   }
 
@@ -606,11 +635,19 @@
           var lockNow = isTrue(params.custom_fields[F.LOCK].value);
           var amtField = params.custom_fields[F.AMT];
           var amtNow = amtField ? num(amtField.value) : 0;
+          var changed = false;
           if (lockNow && !snap.locked && Math.abs(amtNow - snap.amount) < TOLERANCE) {
             var tree = inst.items_to_supply_tree.jstree(true);
             var head = tree.get_node(snap.id);
             var total = sumAtoms(inst, headingAtoms(inst, tree, head));
             params.custom_fields[F.AMT] = { type: 'money', value: total.toFixed(2) };
+            changed = true;
+          } else if (lockNow && (!snap.locked || Math.abs(amtNow - snap.amount) >= TOLERANCE)) {
+            changed = true;   // locked now, or a new price typed while locked
+          }
+          if (changed) {
+            var when = stamp('items_heading', F.TIME);
+            if (when) params.custom_fields[F.TIME] = when;
           }
         }
       } catch (e) {
@@ -642,6 +679,10 @@
             var inst = $('.custom_itemsFrame').first().data('customItems');
             var tree = inst && inst.items_to_supply_tree && inst.items_to_supply_tree.jstree(true);
             if (tree) cf[F.JAMT] = { type: 'money', value: sumAtoms(inst, allAtoms(inst, tree)).toFixed(2) };
+          }
+          if (!wasLocked || Math.abs(nowAmt - oldAmt) >= TOLERANCE) {
+            var when = stamp('job', F.JTIME);
+            if (when) cf[F.JTIME] = when;
           }
         }
       } catch (e) {
