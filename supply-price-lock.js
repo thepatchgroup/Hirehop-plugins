@@ -428,8 +428,39 @@
     var b = BUTTONS[name];
     $('<button type="button" class="spl_btn">').text(b[0]).attr('title', b[1])
       .css({ marginLeft: '10px', padding: '1px 8px', cursor: 'pointer' })
-      .on('click', function () { b[2](inst); })
+      .on('click', function () { withInst(inst, b[2]); })
       .appendTo(host);
+  }
+
+  function findInst() {
+    var found = null;
+    $('.custom_itemsFrame').each(function () {
+      var i = $(this).data('customItems');
+      if (i && i.__spl_patched && !found) found = i;
+    });
+    return found;
+  }
+
+  // HireHop only builds the supply list the first time the Supplying tab is
+  // opened. From the Job tab, open it quietly, wait for the list, and go back.
+  async function loadItems() {
+    var tab = document.getElementById('supplying_tab');
+    var back = $('a[href="#details_tab"]')[0];
+    if (!tab) return null;
+    tab.click();
+    await waitFor(function () {
+      var i = findInst();
+      var t = i && i.items_to_supply_tree && i.items_to_supply_tree.jstree(true);
+      return t && t.get_json('#', { flat: true }).length > 0;
+    }, 25000);
+    await sleep(800);
+    if (back) back.click();
+    return findInst();
+  }
+
+  async function withInst(inst, fn) {
+    inst = inst || findInst() || await loadItems();
+    if (inst) fn(inst);
   }
 
   // buttons: true (just Apply, used for errors) or a list such as ['apply', 'relock'].
@@ -551,11 +582,14 @@
 
   // Saves the job's lock fields through the job's own Edit box (kept invisible).
   async function saveJobFields(inst, on, amount) {
-    var je = $('#edit_dialog').data('customJob_edit');
-    if (!je) failWith('could not find the job Edit box', inst);
+    // HireHop only builds the job Edit box the first time Edit is pressed.
     $('#edit_btn').first().trigger('click');
-    var open = await waitFor(function () { return je.element.dialog('isOpen'); }, 6000);
-    if (!open) failWith('could not open the job Edit box', inst);
+    var open = await waitFor(function () {
+      var j = $('#edit_dialog').data('customJob_edit');
+      return j && j.element.dialog('isOpen');
+    }, 8000);
+    var je = $('#edit_dialog').data('customJob_edit');
+    if (!open || !je) failWith('could not open the job Edit box', inst);
     await sleep(500);
     var cf = je.element.data('custom_fields') || {};
     cf[F.JLOCK] = { type: 'boolean', value: on ? '1' : '0' };
@@ -745,44 +779,53 @@
   // A status line under the Job tab's custom fields, with the lock buttons.
   function renderJobPanel() {
     var $cell = $('#cutom_fields_cell');   // (sic) HireHop's own spelling
-    var inst = null;
-    $('.custom_itemsFrame').each(function () {
-      var i = $(this).data('customItems');
-      if (i && i.__spl_patched && !inst) inst = i;
-    });
-    if (!$cell.length || !inst) { $('#spl_job_panel').remove(); return; }
+    if (!$cell.length) return;
     if (!$cell.is(':visible')) return;
-    var tree = inst.items_to_supply_tree && inst.items_to_supply_tree.jstree(true);
-    if (!tree) return;
+    // The supply list is only built once the Supplying tab has been opened, so
+    // until then the panel works from the job's own lock fields.
+    var inst = findInst();
+    var tree = inst && inst.items_to_supply_tree && inst.items_to_supply_tree.jstree(true);
+    if (!tree) inst = inst || null;
 
-    var job = jobLockInfo(inst);
-    var cf = jobCustomFields(inst) || {};
+    var job = jobLockInfo(inst || { options: {} });
+    var cf = jobCustomFields(inst || { options: {} }) || {};
     var when = cf[F.JTIME] ? niceTime(cf[F.JTIME].value) : '';
-    var nLocked = headingNodes(tree).filter(function (h) { return headingLockInfo(h).locked; }).length;
-    var busy = !!inst.__spl_busy;
+    var nLocked = tree ? headingNodes(tree).filter(function (h) { return headingLockInfo(h).locked; }).length : 0;
+    var busy = !!(inst && inst.__spl_busy);
     var head, detail = '', kind, btns = [];
 
     if (busy) {
       head = (inst.__spl_view && inst.__spl_view.text) || 'Working\u2026';
       kind = 'info';
     } else {
-      var p = pendingSummary(inst, tree);
       if (job.locked) {
         head = '\uD83D\uDD12 Job price locked at ' + money(job.amount) + (when ? ' (locked ' + when + ')' : '');
       } else {
         head = '\uD83D\uDD13 Job price not locked' + (nLocked ? ' (' + nLocked + ' heading' + (nLocked === 1 ? '' : 's') + ' locked individually)' : '');
       }
-      var bits = [];
-      if (p.jobPending) bits.push(job.locked ? 'every heading will be locked' : 'every heading will be unlocked');
-      if (p.off.length) bits.push('Off the locked price: ' + p.off.join('; '));
-      if (p.fresh.length) bits.push('Not locked yet: ' + p.fresh.join(', '));
-      if (p.jobOff) bits.push('Job total is now ' + money(p.jobOff.total));
-      var pending = p.off.length || p.jobPending || p.fresh.length || p.jobOff;
-      detail = bits.length ? bits.join('. ') + '.' : (job.locked || nLocked ? 'Every locked heading is at its locked price.' : '');
-      kind = pending ? 'warn' : (job.locked || nLocked ? 'ok' : 'info');
-      if (p.off.length || p.jobPending) btns.push('apply');
-      if (p.off.length || p.fresh.length || p.jobOff) btns.push('relock');
-      btns.push(job.locked ? 'unlock' : 'lock');
+      if (!tree) {
+        detail = 'Open the Supplying tab to see whether any heading is off its price.';
+        kind = job.locked ? 'ok' : 'info';
+        if (job.locked) btns.push('apply', 'relock');
+        btns.push(job.locked ? 'unlock' : 'lock');
+      } else {
+        var p = pendingSummary(inst, tree);
+        var bits = [];
+        if (p.jobPending) bits.push(job.locked ? 'every heading will be locked' : 'every heading will be unlocked');
+        if (p.off.length) bits.push('Off the locked price: ' + p.off.join('; '));
+        if (p.fresh.length) bits.push('Not locked yet: ' + p.fresh.join(', '));
+        if (p.jobOff) bits.push('Job total is now ' + money(p.jobOff.total));
+        var pending = p.off.length || p.jobPending || p.fresh.length || p.jobOff;
+        detail = bits.length ? bits.join('. ') + '.' : (job.locked || nLocked ? 'Every locked heading is at its locked price.' : '');
+        kind = pending ? 'warn' : (job.locked || nLocked ? 'ok' : 'info');
+        if (inst.__spl_view && inst.__spl_view.kind === 'error' && inst.__spl_view.text) {
+          detail = inst.__spl_view.text.replace(/^\uD83D\uDD12\s*/, '');
+          kind = 'error';
+        }
+        if (p.off.length || p.jobPending) btns.push('apply');
+        if (p.off.length || p.fresh.length || p.jobOff) btns.push('relock');
+        btns.push(job.locked ? 'unlock' : 'lock');
+      }
     }
 
     var sig = [head, detail, kind, btns.join(','), busy].join('|');
