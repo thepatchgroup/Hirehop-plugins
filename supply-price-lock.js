@@ -591,14 +591,17 @@
     var je = $('#edit_dialog').data('customJob_edit');
     if (!open || !je) failWith('could not open the job Edit box', inst);
     await sleep(500);
-    var cf = je.element.data('custom_fields') || {};
-    cf[F.JLOCK] = { type: 'boolean', value: on ? '1' : '0' };
-    if (on) {
-      cf[F.JAMT] = { type: 'money', value: amount.toFixed(2) };
-      var when = stamp('job', F.JTIME);
-      if (when) cf[F.JTIME] = when;
-    }
-    je.element.data('custom_fields', cf);
+    // The Edit box reads its custom fields from the boxes on screen, so tick and
+    // fill those (the time is stamped by get_save_params when a lock is set).
+    var $fields = je.custom_fields_container.find(':input.custom_field');
+    var byName = function (n) {
+      return $fields.filter(function () { var f = $(this).data('field'); return f && f.NAME === n; }).first();
+    };
+    var $lock = byName(F.JLOCK);
+    if (!$lock.length) failWith('could not find the Job Price Locked? field in the job Edit box', inst);
+    $lock.prop('checked', !!on).trigger('change');
+    if (on) byName(F.JAMT).val(amount.toFixed(2)).trigger('change');
+    await sleep(200);
     je.save_job_form();
     var closed = await waitFor(function () { return !je.element.dialog('isOpen'); }, 20000);
     if (!closed) failWith('saving the job did not finish', inst);
