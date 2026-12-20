@@ -543,13 +543,17 @@
       if (!$li || !$li.length) return;
       var $a = $li.children('.jstree-anchor').first();
       if (!$a.length) return;
+      // The row is a table inside the anchor; the heading name is in its first cell.
+      var $host = $a.find('td.name_cell > div').first();
+      if (!$host.length) $host = $a;
       var info = headingLockInfo(h);
-      var $old = $a.children('.spl_badge');
+      var $old = $a.find('.spl_badge');
+      if ($old.length && !$old.first().parent().is($host)) { $old.remove(); $old = $(); }
       if (!info.locked) { $old.remove(); return; }
       var total = sumAtoms(inst, headingAtoms(inst, tree, h));
       var off = Math.abs(total - info.amount) >= TOLERANCE;
       var text = '\uD83D\uDD12 ' + money(info.amount) + (off ? ' (now ' + money(total) + ')' : '');
-      var $b = $old.length ? $old.first() : $('<span class="spl_badge">').appendTo($a);
+      var $b = $old.length ? $old.first() : $('<span class="spl_badge">').appendTo($host);
       $b.css({
         marginLeft: '10px', padding: '0 6px', borderRadius: '9px', fontSize: '11px', whiteSpace: 'nowrap',
         border: '1px solid ' + (off ? '#e07070' : '#7bc47f'),
