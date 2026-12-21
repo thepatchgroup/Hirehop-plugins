@@ -803,8 +803,8 @@
         var $ru = $ruOld.length ? $ruOld : $('<span class="spl_rollup">').appendTo($ruCell.children('div').first());
         $ruCell.css('overflow', 'visible').children('div').first().css('overflow', 'visible');
         $ru.css({
-          display: 'block', width: '146px', textAlign: 'right', whiteSpace: 'nowrap',
-          fontWeight: 'bold', fontStyle: 'normal', fontSize: '11px', color: '#1f4e79'
+          display: 'block', width: '136px', textAlign: 'right', whiteSpace: 'nowrap', lineHeight: '24px', marginTop: '-3px',
+          fontWeight: 'bold', fontStyle: 'italic', fontSize: '12px', color: '#1f4e79'
         }).attr('title', 'Everything inside ' + h.data.title + ' including its ' + ru.subs + ' sub-heading' + (ru.subs === 1 ? '' : 's') + ', ex VAT')
           .text('All inside ' + money(ru.total));
       }
