@@ -29,6 +29,11 @@
  *  - Labour-only headings, and headings that total 0, are locked too (labour is never
  *    discounted); if a labour-only one goes off its price, Re-lock at current prices
  *    accepts the new total.
+ *  - "Lock for quote" / "Lock for confirmation" (press just before printing or emailing
+ *    it) locks every heading and the job at the current prices and tags the lock with
+ *    the version the document will print (archive count + 1), e.g. "Quote V14".
+ *    Optional Text fields (30 characters): price_lock_version (heading), job_price_lock_version (job).
+ *    Re-locking without sending clears the version on what it re-locks.
  *
  * Header items
  *  1. Heading price lock (per heading, native heading edit box)
@@ -50,7 +55,9 @@
     JLOCK: 'job_price_lock',
     JAMT: 'job_price_lock_amount',
     TIME: 'price_lock_time',        // optional: Date and time, on headings
-    JTIME: 'job_price_lock_time'    // optional: Date and time, on the job
+    JTIME: 'job_price_lock_time',   // optional: Date and time, on the job
+    VER: 'price_lock_version',      // optional: Text, on headings ("Quote V14")
+    JVER: 'job_price_lock_version'  // optional: Text, on the job ("Quote V14")
   };
 
   var SCAN_INTERVAL_MS = 1500;
@@ -131,6 +138,21 @@
     if (!value || !window.moment) return '';
     var m = window.moment(value);
     return m.isValid() ? m.format('D MMM YYYY, HH:mm') : '';
+  }
+
+  function hasField(group, name) { return !!fieldDefinition(group, name); }
+
+  function verData(value) { return { type: 'string', value: value || '' }; }
+
+  // The quote / confirmation prints "Version" = number of archives on the job + 1.
+  async function nextVersion() {
+    var id = window.job_data && window.job_data.ID;
+    if (!id) throw new Error('could not tell which job this is');
+    var r = await fetch('/php_functions/archive_list.php?pq_datatype=JSON&page=0&rows=1&job=' + encodeURIComponent(id),
+      { credentials: 'same-origin' }).then(function (x) { return x.json(); });
+    var n = parseInt(r && (r.totalRecords !== undefined ? r.totalRecords : r.total), 10);
+    if (isNaN(n)) throw new Error('could not read the job\u2019s archive count');
+    return 'V' + (n + 1);
   }
 
   // -------------------------------------------------------------- tree reads
@@ -234,7 +256,8 @@
   function headingLockInfo(node) {
     return {
       locked: isTrue(cfValue(node.data, F.LOCK)),
-      amount: num(cfValue(node.data, F.AMT))
+      amount: num(cfValue(node.data, F.AMT)),
+      ver: String(cfValue(node.data, F.VER) || '')
     };
   }
 
@@ -247,10 +270,11 @@
 
   function jobLockInfo(inst) {
     var cf = jobCustomFields(inst);
-    if (!cf) return { locked: false, amount: 0 };
+    if (!cf) return { locked: false, amount: 0, ver: '' };
     return {
       locked: !!cf[F.JLOCK] && isTrue(cf[F.JLOCK].value),
-      amount: cf[F.JAMT] ? num(cf[F.JAMT].value) : 0
+      amount: cf[F.JAMT] ? num(cf[F.JAMT].value) : 0,
+      ver: cf[F.JVER] && cf[F.JVER].value ? String(cf[F.JVER].value) : ''
     };
   }
 
@@ -448,7 +472,9 @@
     apply: ['Apply price locks', 'Pull the prices back to the locked prices', function (inst) { runCheck(inst); }],
     relock: ['Re-lock at current prices', 'Accept the current prices as the new locked prices', function (inst) { relock(inst); }],
     lock: ['Lock job at current prices', 'Lock the job (and every heading) at the prices as they are now', function (inst) { relock(inst, { jobOn: true }); }],
-    unlock: ['Unlock job', 'Unlock the job and every heading', function (inst) { unlockJob(inst); }]
+    unlock: ['Unlock job', 'Unlock the job and every heading', function (inst) { unlockJob(inst); }],
+    sendq: ['Lock for quote', 'Press just before printing or emailing the quote: locks the job and every heading at the current prices and tags them \u201cQuote V..\u201d with the version the quote will print', function (inst) { sendLock(inst, 'Quote'); }],
+    sendc: ['Lock for confirmation', 'Press just before printing or emailing the order confirmation: locks the job and every heading at the current prices and tags them \u201cConfirmation V..\u201d with the version it will print', function (inst) { sendLock(inst, 'Confirmation'); }]
   };
 
   function addButton(host, inst, name) {
@@ -521,14 +547,15 @@
     var n = 0;
     heads.forEach(function (h) {
       var i = headingLockInfo(h);
-      if (i.locked) { n++; tip.push(h.data.title + ' ' + money(i.amount)); }
+      if (i.locked) { n++; tip.push(h.data.title + ' ' + money(i.amount) + (i.ver ? ' (' + i.ver + ')' : '')); }
     });
     if (n) parts.push(n === heads.length ? n + ' heading' + (n === 1 ? '' : 's') : n + ' of ' + heads.length + ' headings');
     var job = jobLockInfo(inst);
     if (job.locked) {
       var jcf = jobCustomFields(inst);
       var jt = jcf && jcf[F.JTIME] ? niceTime(jcf[F.JTIME].value) : '';
-      parts.push('Job ' + money(job.amount) + (jt ? ' (locked ' + jt + ')' : ''));
+      var jv = job.ver ? job.ver + (jt ? ', ' : '') : '';
+      parts.push('Job ' + money(job.amount) + (jv || jt ? ' (' + (job.ver ? jv : '') + (jt ? 'locked ' + jt : '') + ')' : ''));
     }
     inst.__spl_tip = tip.join('\n');
     if (!parts.length) return '';
@@ -633,7 +660,7 @@
   }
 
   // Saves the job's lock fields through the job's own Edit box (kept invisible).
-  async function saveJobFields(inst, on, amount) {
+  async function saveJobFields(inst, on, amount, ver) {
     // HireHop only builds the job Edit box the first time Edit is pressed.
     $('#edit_btn').first().trigger('click');
     var open = await waitFor(function () {
@@ -653,9 +680,13 @@
     if (!$lock.length) failWith('could not find the Job Price Locked? field in the job Edit box', inst);
     $lock.prop('checked', !!on).trigger('change');
     if (on) byName(F.JAMT).val(amount.toFixed(2)).trigger('change');
+    var $ver = byName(F.JVER);
+    if ($ver.length) $ver.val(on ? (ver || '') : '').trigger('change');
+    window.__spl_jobVer = on ? (ver || '') : '';
     await sleep(200);
     je.save_job_form();
     var closed = await waitFor(function () { return !je.element.dialog('isOpen'); }, 20000);
+    window.__spl_jobVer = undefined;
     if (!closed) failWith('saving the job did not finish', inst);
     await sleep(STEP_DELAY_MS);
   }
@@ -691,14 +722,14 @@
       });
       for (var i = 0; i < todo.length; i++) {
         say('Re-locking ' + todo[i].head.data.title + ' at ' + money(todo[i].amount) + ' (' + (i + 1) + ' of ' + todo.length + ')\u2026');
-        inst.__spl_force = { id: todo[i].head.id, amount: todo[i].amount };
+        inst.__spl_force = { id: todo[i].head.id, amount: todo[i].amount, ver: '' };
         try { await setHeadingLock(inst, tree, todo[i].head, true); } finally { inst.__spl_force = null; }
       }
       if (jobOn) {
         var jobTotal = sumAtoms(inst, allAtoms(inst, tree));
         if (!job.locked || todo.length || Math.abs(jobTotal - job.amount) >= TOLERANCE) {
           say('Re-locking the job at ' + money(jobTotal) + '\u2026');
-          await saveJobFields(inst, true, jobTotal);
+          await saveJobFields(inst, true, jobTotal, '');
           await waitFor(function () { return jobLockInfo(inst).locked; }, 5000);
           inst.__spl_jobSeen = true;
         }
@@ -707,6 +738,51 @@
       showBar(inst, todo.length || jobOn ? s : '\uD83D\uDD12 Nothing to re-lock: every locked heading is already at its locked price.', s ? 'ok' : 'info');
     } catch (e) {
       showBar(inst, '\uD83D\uDD12 Re-lock stopped: ' + (e && e.message ? e.message : e), e && e.cooldown ? 'warn' : 'error', true);
+      if (window.console) console.error('[supply-price-lock]', e);
+    } finally {
+      if (hid) setWorking(false);
+      inst.__spl_force = null;
+      inst.__spl_busy = false;
+    }
+  }
+
+  // Lock for sending: lock the job and every heading at the current prices and tag
+  // them with the version the quote / confirmation will print (archive count + 1).
+  async function sendLock(inst, doc) {
+    if (inst.__spl_busy) return;
+    var tree = inst.items_to_supply_tree.jstree(true);
+    if (!tree || cooling(inst)) return;
+    inst.__spl_busy = true;
+    var hid = false;
+    var say = function (t) { showBar(inst, '\uD83D\uDD12 ' + t, 'info'); };
+    try {
+      say('Checking the version number\u2026');
+      var vno = await nextVersion();
+      var tag = (doc || 'Quote') + ' ' + vno;
+      setWorking(true); hid = true;
+      var tagHeads = hasField('items_heading', F.VER);
+      var todo = [];
+      headingNodes(tree).forEach(function (h) {
+        var info = headingLockInfo(h);
+        var total = sumAtoms(inst, headingAtoms(inst, tree, h));
+        if (!info.locked || Math.abs(total - info.amount) >= TOLERANCE || (tagHeads && info.ver !== tag)) {
+          todo.push({ head: h, amount: total });
+        }
+      });
+      for (var i = 0; i < todo.length; i++) {
+        say('Locking ' + todo[i].head.data.title + ' at ' + money(todo[i].amount) + ' as ' + tag + ' (' + (i + 1) + ' of ' + todo.length + ')\u2026');
+        inst.__spl_force = { id: todo[i].head.id, amount: todo[i].amount, ver: tag };
+        try { await setHeadingLock(inst, tree, todo[i].head, true); } finally { inst.__spl_force = null; }
+      }
+      var jobTotal = sumAtoms(inst, allAtoms(inst, tree));
+      say('Locking the job at ' + money(jobTotal) + ' as ' + tag + '\u2026');
+      await saveJobFields(inst, true, jobTotal, tag);
+      await waitFor(function () { var j = jobLockInfo(inst); return j.locked && (!hasField('job', F.JVER) || j.ver === tag); }, 5000);
+      inst.__spl_jobSeen = true;
+      showBar(inst, '\uD83D\uDD12 Locked as ' + tag + ' at ' + money(jobTotal) + '. Now print or email the ' + (doc === 'Confirmation' ? 'order confirmation' : 'quote') +
+        ': it will show Version ' + vno.slice(1) + '.', 'ok');
+    } catch (e) {
+      showBar(inst, '\uD83D\uDD12 Lock for sending stopped: ' + (e && e.message ? e.message : e), e && e.cooldown ? 'warn' : 'error', true);
       if (window.console) console.error('[supply-price-lock]', e);
     } finally {
       if (hid) setWorking(false);
@@ -782,10 +858,11 @@
       var btns = [];
       if (p.off.length || p.jobPending) btns.push('apply');
       if (p.off.length || p.fresh.length || p.jobOff) btns.push('relock');
+      btns.push('sendq', 'sendc');
       showBar(inst, '\uD83D\uDD12 ' + msg.join('. ') + '.', 'warn', btns);
     } else {
       var s = idleSummary(inst, tree);
-      showBar(inst, s, s ? 'ok' : 'info');
+      showBar(inst, s || '\uD83D\uDD13 No price locks on this job.', s ? 'ok' : 'info', ['sendq', 'sendc']);
     }
   }
 
@@ -840,6 +917,7 @@
         background: off ? '#fdecea' : '#effaf0',
         color: '#333'
       }).attr('title', (off ? 'Locked price ' + money(info.amount) + ' - waiting to adjust' : 'Price locked at ' + money(info.amount)) +
+        (info.ver ? ', ' + info.ver : '') +
         (niceTime(cfValue(h.data, F.TIME)) ? ' (locked ' + niceTime(cfValue(h.data, F.TIME)) + ')' : '')).text(text);
     });
   }
@@ -1017,7 +1095,7 @@
       kind = 'info';
     } else {
       if (job.locked) {
-        head = '\uD83D\uDD12 Job price locked at ' + money(job.amount) + (when ? ' (locked ' + when + ')' : '');
+        head = '\uD83D\uDD12 Job price locked at ' + money(job.amount) + (job.ver ? ' as ' + job.ver : '') + (when ? ' (locked ' + when + ')' : '');
       } else {
         head = '\uD83D\uDD13 Job price not locked' + (nLocked ? ' (' + nLocked + ' heading' + (nLocked === 1 ? '' : 's') + ' locked individually)' : '');
       }
@@ -1025,7 +1103,7 @@
         detail = 'Open the Supplying tab to see whether any heading is off its price.';
         kind = job.locked ? 'ok' : 'info';
         if (job.locked) btns.push('apply', 'relock');
-        btns.push(job.locked ? 'unlock' : 'lock');
+        btns.push(job.locked ? 'unlock' : 'lock', 'sendq', 'sendc');
       } else {
         var p = pendingSummary(inst, tree);
         var bits = [];
@@ -1042,7 +1120,7 @@
         }
         if (p.off.length || p.jobPending) btns.push('apply');
         if (p.off.length || p.fresh.length || p.jobOff) btns.push('relock');
-        btns.push(job.locked ? 'unlock' : 'lock');
+        btns.push(job.locked ? 'unlock' : 'lock', 'sendq', 'sendc');
       }
     }
 
@@ -1125,6 +1203,11 @@
             var when = stamp('items_heading', F.TIME);
             if (when) params.custom_fields[F.TIME] = when;
           }
+          // Version tag: set by Lock for sending, cleared by any other lock change.
+          if (hasField('items_heading', F.VER)) {
+            if (lockNow && force && force.id === snap.id) params.custom_fields[F.VER] = verData(force.ver);
+            else if (changed || (!lockNow && snap.locked)) params.custom_fields[F.VER] = verData('');
+          }
         }
       } catch (e) {
         if (window.console) console.error('[supply-price-lock]', e);
@@ -1159,8 +1242,12 @@
           if (!wasLocked || Math.abs(nowAmt - oldAmt) >= TOLERANCE) {
             var when = stamp('job', F.JTIME);
             if (when) cf[F.JTIME] = when;
+            if (window.__spl_jobVer === undefined && hasField('job', F.JVER)) cf[F.JVER] = verData('');
           }
         }
+        // Lock for sending / Re-lock / Unlock say what the version should be.
+        if (cf && window.__spl_jobVer !== undefined && hasField('job', F.JVER)) cf[F.JVER] = verData(window.__spl_jobVer);
+        else if (cf && cf[F.JLOCK] && !isTrue(cf[F.JLOCK].value) && hasField('job', F.JVER)) cf[F.JVER] = verData('');
       } catch (e) {
         if (window.console) console.error('[supply-price-lock]', e);
       }
