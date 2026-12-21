@@ -921,8 +921,10 @@
   // Saves the quote PDF to the job's Files. Called by the quote preview's "Save to Files"
   // button (through window.patchQuoteFiles). Returns { ok, message }.
   var filesBusy = false;
-  async function saveQuoteToFiles(opts, portal, what, ver, say) {
+  async function saveQuoteToFiles(opts, portal, what, ver, say, ask) {
     say = say || function () {};
+    // Questions are asked in the quote's own tab (it may be a separate tab from this job page).
+    ask = ask || function (m) { return window.confirm(m); };
     var id = window.job_data && window.job_data.ID;
     var inst = findInst();
     if (filesBusy || (inst && inst.__spl_busy)) return { ok: false, message: 'The plugin is busy: try again in a moment.' };
@@ -934,7 +936,7 @@
     if (tree) {
       var p = pendingSummary(inst, tree);
       if ((p.off.length || p.jobOff || p.fresh.length) &&
-          !window.confirm('Some prices have changed since ' + job.ver + ' was locked, so this PDF won\u2019t match ' + job.ver + '.\n\nSave it to Files anyway?'))
+          !ask('Some prices have changed since ' + job.ver + ' was locked, so this PDF won\u2019t match ' + job.ver + '.\n\nSave it to Files anyway?'))
         return { ok: false, message: 'Not saved.' };
     }
     filesBusy = true;
@@ -1003,7 +1005,7 @@
         portal: !!fieldDefinition('files', F.PORTAL)
       };
     },
-    save: function (opts, portal, what, ver, say) { return saveQuoteToFiles(opts || {}, portal, what, ver, say); }
+    save: function (opts, portal, what, ver, say, ask) { return saveQuoteToFiles(opts || {}, portal, what, ver, say, ask); }
   };
 
   function refreshFilesTab() {
