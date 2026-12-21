@@ -496,23 +496,41 @@
     var bar = inst.__spl_bar;
     if (!bar || !bar.length || !$.contains(document, bar[0])) bar = inst.__spl_bar = createBar(inst);
     var c = COLOURS[kind || 'info'];
-    bar.css({ background: c[0], borderColor: c[1] }).text(text).toggle(!!text);
+    // The search box shares this row (right hand side); keep it across redraws.
+    var $s = inst.__spl_search;
+    var hasSearch = !!($s && $s.length);
+    if (hasSearch) $s.detach();
+    bar.empty();
+    var hasText = !!text;
+    if (hasText) bar.css({ background: c[0], borderColor: c[1], padding: '4px 8px' });
+    else bar.css({ background: 'transparent', borderColor: 'transparent', padding: '0 8px' });
+    bar.css({ display: (hasText || hasSearch) ? 'flex' : 'none', flexWrap: 'wrap', alignItems: 'center' });
+    if (hasText) {
+      $('<span class="spl_bar_text">').css({ flex: '1 1 260px', marginRight: '6px' })
+        .attr('title', kind === 'ok' && inst.__spl_tip ? inst.__spl_tip : '').text(text).appendTo(bar);
+    }
     if (buttons === true) buttons = ['apply'];
     (buttons || []).forEach(function (name) { addButton(bar, inst, name); });
+    if (hasSearch) $s.appendTo(bar);
   }
 
   function idleSummary(inst, tree) {
     var parts = [];
-    headingNodes(tree).forEach(function (h) {
+    var tip = [];
+    var heads = headingNodes(tree);
+    var n = 0;
+    heads.forEach(function (h) {
       var i = headingLockInfo(h);
-      if (i.locked) parts.push(h.data.title + ' ' + money(i.amount));
+      if (i.locked) { n++; tip.push(h.data.title + ' ' + money(i.amount)); }
     });
+    if (n) parts.push(n === heads.length ? n + ' heading' + (n === 1 ? '' : 's') : n + ' of ' + heads.length + ' headings');
     var job = jobLockInfo(inst);
     if (job.locked) {
       var jcf = jobCustomFields(inst);
       var jt = jcf && jcf[F.JTIME] ? niceTime(jcf[F.JTIME].value) : '';
       parts.push('Job ' + money(job.amount) + (jt ? ' (locked ' + jt + ')' : ''));
     }
+    inst.__spl_tip = tip.join('\n');
     if (!parts.length) return '';
     return '\uD83D\uDD12 Price locked: ' + parts.join(' \u00B7 ');
   }
@@ -850,7 +868,7 @@
     if (!inst.__spl_count) return;
     var n = (inst.__spl_hits || []).length;
     var terms = (inst.__spl_query || '').trim();
-    inst.__spl_count.text(n ? (inst.__spl_hitIdx + 1) + ' of ' + n : (terms ? 'No matches' : ''));
+    inst.__spl_count.text(n === 1 ? '1 row' : (n ? (inst.__spl_hitIdx + 1) + ' of ' + n + ' rows' : (terms ? 'No matches' : '')));
   }
 
   function paintHits(inst) {
@@ -940,13 +958,16 @@
   function ensureSearch(inst) {
     var $row = inst.__spl_search;
     if ($row && $row.length && $.contains(document, $row[0])) return;
-    var $anchor = inst.element.find('.entire_tree_container').first();
-    if (!$anchor.length) return;
+    if (!inst.element || !inst.element.length) return;
+    var bar = inst.__spl_bar;
+    if (!bar || !bar.length || !$.contains(document, bar[0])) bar = inst.__spl_bar = createBar(inst);
     injectStyle();
-    $row = inst.__spl_search = $('<div class="spl_search">').css({ margin: '4px 0', display: 'flex', alignItems: 'center', fontSize: '12px' });
-    var $in = $('<input type="search" class="spl_search_input" placeholder="Search items, part numbers, descriptions (kit contents too)">')
-      .css({ flex: '0 1 380px', padding: '3px 6px', marginRight: '6px' }).val(inst.__spl_query || '');
-    var $count = inst.__spl_count = $('<span class="spl_search_count">').css({ color: '#555', minWidth: '70px', marginLeft: '6px' });
+    $row = inst.__spl_search = $('<div class="spl_search">').css({ display: 'flex', alignItems: 'center', fontSize: '12px', marginLeft: 'auto', flex: '0 0 auto', paddingLeft: '10px' });
+    var $in = $('<input type="search" class="spl_search_input" placeholder="Search items (kit contents too)">')
+      .attr('title', 'Searches item names, item codes and descriptions, kit contents included')
+      .css({ flex: '0 1 300px', width: '300px', padding: '3px 6px', marginRight: '6px' }).val(inst.__spl_query || '');
+    var $count = inst.__spl_count = $('<span class="spl_search_count">').attr('title', 'Rows that match (kit contents included)')
+      .css({ color: '#555', minWidth: '90px', marginLeft: '6px', whiteSpace: 'nowrap' });
     var btn = function (label, title) {
       return $('<button type="button">').text(label).attr('title', title).css({ padding: '1px 8px', marginRight: '4px', cursor: 'pointer' });
     };
@@ -963,7 +984,11 @@
       else if (e.which === 27) { $in.val(''); runSearch(inst, ''); }
     }).on('keyup keypress', function (e) { e.stopPropagation(); });
     $row.append($in, $prev, $next, $clear, $count);
-    $anchor.before($row);
+    $row.appendTo(bar);
+    var v = inst.__spl_view;
+    if (!v || !v.text) {
+      bar.css({ display: 'flex', flexWrap: 'wrap', alignItems: 'center', background: 'transparent', borderColor: 'transparent', padding: '0 8px' });
+    }
     setCount(inst);
   }
 
