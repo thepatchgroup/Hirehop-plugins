@@ -65,7 +65,8 @@
     VER: 'price_lock_version',      // optional: Text, on headings ("V14")
     JVER: 'job_price_lock_version', // optional: Text, on the job ("V14")
     QOPTS: 'quote_options',         // Text on the job: the quote's ticks, for HireHop's PDF maker
-    PORTAL: 'show_in_portal'        // optional: Yes or no, on files
+    PORTAL: 'show_in_portal',       // optional: Yes or no, on files
+    TICKS: 'quote_ticks'            // optional: Text on files, the full list of ticks
   };
 
   // The quote document ("1. Patch Quote - Options") that Save quote to Files turns into a PDF.
@@ -74,13 +75,13 @@
   // The quote's tick boxes (same names as its options bar), each with a one-letter code
   // so they fit in the job's quote_options field ("v1:stw").
   var QOPTS = [
-    ['summary', 's', 'Summary page'], ['discount', 'd', 'Discount'], ['discpct', 'p', 'Discount %'],
-    ['prices', 'i', 'Item prices'], ['accessories', 'a', 'Accessories'], ['subtotals', 't', 'Sub-group totals'],
-    ['stats', 'w', 'Value & weight'], ['payterms', 'y', 'Payment terms'], ['hdates', 'h', 'Heading dates'],
-    ['ldates', 'l', 'Labour dates'], ['ldays', 'n', 'Labour days'], ['hperiod', 'c', 'Charge period'],
-    ['bd_hire_split', 'B', 'Breakdown: Hire equipment + Licences'], ['bd_hire_all', 'A', 'Breakdown: Hire equipment (incl. licences)'],
-    ['bd_labour', 'L', 'Breakdown: Labour'], ['bd_labour_all', 'K', 'Breakdown: Labour (incl. accommodation & expenses)'],
-    ['bd_logistics', 'G', 'Breakdown: Logistics'], ['bd_accommodation', 'M', 'Breakdown: Accommodation & expenses']
+    ['summary', 's', 'Summary page', 'Summary'], ['discount', 'd', 'Discount', 'Discount'], ['discpct', 'p', 'Discount %', 'Disc %'],
+    ['prices', 'i', 'Item prices', 'Prices'], ['accessories', 'a', 'Accessories', 'Accessories'], ['subtotals', 't', 'Sub-group totals', 'Subtotals'],
+    ['stats', 'w', 'Value & weight', 'Value/weight'], ['payterms', 'y', 'Payment terms', 'Pay terms'], ['hdates', 'h', 'Heading dates', 'Head dates'],
+    ['ldates', 'l', 'Labour dates', 'Lab dates'], ['ldays', 'n', 'Labour days', 'Lab days'], ['hperiod', 'c', 'Charge period', 'Charge period'],
+    ['bd_hire_split', 'B', 'Breakdown: Hire equipment + Licences', 'BD hire+lic'], ['bd_hire_all', 'A', 'Breakdown: Hire equipment (incl. licences)', 'BD hire all'],
+    ['bd_labour', 'L', 'Breakdown: Labour', 'BD labour'], ['bd_labour_all', 'K', 'Breakdown: Labour (incl. accommodation & expenses)', 'BD labour all'],
+    ['bd_logistics', 'G', 'Breakdown: Logistics', 'BD logistics'], ['bd_accommodation', 'M', 'Breakdown: Accommodation & expenses', 'BD accom']
   ];
   var QDEFAULT = { subtotals: true, stats: true };   // the template's own defaults
   var QCLASH = { bd_hire_split: ['bd_hire_all'], bd_hire_all: ['bd_hire_split'], bd_labour: ['bd_labour_all'],
@@ -867,9 +868,15 @@
     } catch (e) { /* no storage */ }
   }
 
-  function optsSummary(o) {
-    var on = QOPTS.filter(function (q) { return o[q[0]]; }).map(function (q) { return q[2]; });
+  function optsSummary(o, short) {
+    var on = QOPTS.filter(function (q) { return o[q[0]]; }).map(function (q) { return short ? q[3] : q[2]; });
     return on.length ? on.join(', ') : 'none';
+  }
+
+  // HireHop keeps about 45 characters of a file's description.
+  function shortTicks(o) {
+    var t = optsSummary(o, true);
+    return t.length <= 45 ? t : t.slice(0, 44).replace(/,?\s*[^,]*$/, '') + '\u2026';
   }
 
   function openSaveDialog(inst) {
@@ -993,8 +1000,11 @@
       var cf = {};
       var pdef = fieldDefinition('files', F.PORTAL);
       if (pdef && portal !== null) cf[F.PORTAL] = { type: pdef.TYPE || 'boolean', value: portal ? '1' : '0' };
-      var desc = 'Quote ' + ver + ' \u00B7 Ticks: ' + optsSummary(opts);
-      var body = $.param({ ID: up.id, MAIN_ID: id, TYPE: 1, LINK: '', NAME: name, DESCRIPTION: desc,
+      var tdef = fieldDefinition('files', F.TICKS);
+      if (tdef) cf[F.TICKS] = { type: tdef.TYPE || 'string', value: optsSummary(opts) };
+      var desc = shortTicks(opts);
+      // HireHop adds the extension back on to the name itself.
+      var body = $.param({ ID: up.id, MAIN_ID: id, TYPE: 1, LINK: '', NAME: name.replace(/\.pdf$/i, ''), DESCRIPTION: desc,
         CUSTOM_FIELDS: JSON.stringify(cf), local: window.moment ? window.moment().format('YYYY-MM-DD HH:mm:ss') : '', tz: window.timezone || '' });
       var ed = await fetch('/php_functions/attach_save_edit.php', { method: 'POST', credentials: 'same-origin',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: body }).then(function (x) { return x.json(); }).catch(function () { return null; });
