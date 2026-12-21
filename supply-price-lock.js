@@ -29,7 +29,7 @@
  *  - Labour-only headings, and headings that total 0, are locked too (labour is never
  *    discounted); if a labour-only one goes off its price, Re-lock at current prices
  *    accepts the new total.
- *  - "Lock for quote" creates the next quote version: it locks every heading and the
+ *  - "Lock to new version" creates the next quote version: it locks every heading and the
  *    job at the current prices, tags the lock with the version (archive count + 1,
  *    e.g. "V14") and saves the "Quote sent - V14 - date" archive. The quote templates
  *    print the job's version field (or "Draft") and no longer archive on print.
@@ -474,7 +474,7 @@
     relock: ['Re-lock at current prices', 'Accept the current prices as the new locked prices', function (inst) { relock(inst); }],
     lock: ['Lock job at current prices', 'Lock the job (and every heading) at the prices as they are now', function (inst) { relock(inst, { jobOn: true }); }],
     unlock: ['Unlock job', 'Unlock the job and every heading', function (inst) { unlockJob(inst); }],
-    sendq: ['Lock for quote', 'Creates the next quote version: locks the job and every heading at the current prices, tags them with the version (e.g. V14) and saves the \u201cQuote sent - V14\u201d archive. Then print or email the quote.', function (inst) { sendLock(inst); }]
+    sendq: ['Lock to new version', 'Creates the next quote version: locks the job and every heading at the current prices, tags them with the version (e.g. V14) and saves the \u201cQuote sent - V14\u201d archive. Then print or email the quote.', function (inst) { sendLock(inst); }]
   };
 
   function addButton(host, inst, name) {
@@ -746,7 +746,7 @@
     }
   }
 
-  // Lock for quote: lock the job and every heading at the current prices and tag
+  // Lock to new version: lock the job and every heading at the current prices and tag
   // them with the version the quote / confirmation will print (archive count + 1).
   async function sendLock(inst) {
     if (inst.__spl_busy) return;
@@ -786,7 +786,7 @@
       refreshArchiveTab();
       showBar(inst, '\uD83D\uDD12 Saved ' + tag + ' at ' + money(jobTotal) + ' (archive \u201c' + desc + '\u201d). Print or email the quote: it will show Version ' + tag.slice(1) + '.', 'ok');
     } catch (e) {
-      showBar(inst, '\uD83D\uDD12 Lock for quote stopped: ' + (e && e.message ? e.message : e), e && e.cooldown ? 'warn' : 'error', true);
+      showBar(inst, '\uD83D\uDD12 Lock to new version stopped: ' + (e && e.message ? e.message : e), e && e.cooldown ? 'warn' : 'error', true);
       if (window.console) console.error('[supply-price-lock]', e);
     } finally {
       if (hid) setWorking(false);
