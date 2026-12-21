@@ -23,6 +23,11 @@
  *    touches headings that are off their price (plus new headings while the job lock
  *    is on), then updates the job's locked total in one save.
  *  - The Job tab shows the lock status with Lock / Unlock / Re-lock / Apply buttons.
+ *  - Headings that contain sub-headings show "All inside £x" (ex VAT) at the right of the row.
+ *  - Search box above the list highlights lines by name, part number, description or
+ *    barcode, kit contents included (Enter = next match).
+ *  - Labour-only headings are locked too (labour is never discounted); if one goes off
+ *    its price, Re-lock at current prices accepts the new total.
  *
  * Header items
  *  1. Heading price lock (per heading, native heading edit box)
@@ -169,6 +174,21 @@
       });
     })(headNode);
     return atoms;
+  }
+
+  // A heading's own lines plus everything inside its sub-headings (ex VAT).
+  function rollupTotal(inst, tree, head) {
+    var total = sumAtoms(inst, headingAtoms(inst, tree, head));
+    var subs = 0;
+    (function walk(node) {
+      (node.children || []).forEach(function (cid) {
+        var c = tree.get_node(cid);
+        if (!c || !c.data) return;
+        if (c.data.kind === 0) { subs++; total += sumAtoms(inst, headingAtoms(inst, tree, c)); }
+        walk(c);
+      });
+    })(head);
+    return { total: round2(total), subs: subs };
   }
 
   // Every priced line in the job, with the heading it belongs to (or null).
@@ -372,25 +392,30 @@
 
   // ------------------------------------------------------------- the checker
 
-  function findWork(inst, tree) {
+  // Next locked heading that is off its price and can be balanced. Headings with
+  // no hire or sales lines (labour only) cannot be balanced: they are listed in
+  // the stuck list (when given) and the user can re-lock them at their new total.
+  function findWork(inst, tree, stuck) {
     var heads = headingNodes(tree);
     var work = null;
 
-    // 1. locked headings
     for (var i = 0; i < heads.length; i++) {
       var info = headingLockInfo(heads[i]);
       if (!info.locked) continue;
       var atoms = headingAtoms(inst, tree, heads[i]);
       var total = sumAtoms(inst, atoms);
-      if (!work && Math.abs(total - info.amount) >= TOLERANCE) {
-        var scal = atoms.filter(isScalable);
+      if (Math.abs(total - info.amount) < TOLERANCE) continue;
+      var scal = atoms.filter(isScalable);
+      if (sumAtoms(inst, scal) <= 0) {
+        if (stuck) stuck.push(heads[i].data.title);
+        continue;
+      }
+      if (!work) {
         var fixed = round2(total - sumAtoms(inst, scal));
         work = { label: heads[i].data.title, atoms: scal, target: round2(info.amount - fixed), total: total, goal: info.amount };
       }
     }
-    if (work) return work;
-
-    return null;
+    return work;
   }
 
   // While adjusting, HireHop's own edit boxes are used behind the scenes;
@@ -499,8 +524,9 @@
     var heads = headingNodes(tree).filter(function (h) {
       var info = headingLockInfo(h);
       if (info.locked === job.locked) return false;
-      // Nothing to hold on a heading with no priced hire lines (empty, or labour only).
-      if (job.locked && sumAtoms(inst, headingAtoms(inst, tree, h).filter(isScalable)) <= 0) return false;
+      // Nothing to hold on a heading with no priced lines at all. Labour-only headings
+      // are locked too; labour is simply never discounted to balance them.
+      if (job.locked && sumAtoms(inst, headingAtoms(inst, tree, h)) <= 0) return false;
       return true;
     });
     for (var i = 0; i < heads.length; i++) {
@@ -543,8 +569,10 @@
         await syncJobLock(inst, tree, say);
         await sleep(600);
       }
+      var stuck = [];
       for (var pass = 0; pass < MAX_PASSES; pass++) {
-        var work = findWork(inst, tree);
+        stuck = [];
+        var work = findWork(inst, tree, stuck);
         if (!work) break;
         var plan = scalePlan(inst, work.atoms, work.target);
         if (plan.error) {
@@ -561,8 +589,13 @@
           return;
         }
       }
-      var s = idleSummary(inst, tree);
-      showBar(inst, s, s ? 'ok' : 'info');
+      if (stuck.length) {
+        showBar(inst, '\uD83D\uDD12 Can\u2019t balance ' + stuck.join(', ') + ': no hire lines to adjust (labour is never discounted). Press Re-lock at current prices to accept ' +
+          (stuck.length === 1 ? 'its new total' : 'their new totals') + '.', 'warn', ['relock']);
+      } else {
+        var s = idleSummary(inst, tree);
+        showBar(inst, s, s ? 'ok' : 'info');
+      }
     } catch (e) {
       showBar(inst, '\uD83D\uDD12 Price lock stopped: ' + (e && e.message ? e.message : e), e && e.cooldown ? 'warn' : 'error', true);
       if (window.console) console.error('[supply-price-lock]', e);
@@ -633,7 +666,7 @@
         var total = sumAtoms(inst, atoms);
         if (info.locked) {
           if (Math.abs(total - info.amount) >= TOLERANCE) todo.push({ head: h, amount: total });
-        } else if (jobOn && sumAtoms(inst, atoms.filter(isScalable)) > 0) {
+        } else if (jobOn && total > 0) {
           todo.push({ head: h, amount: total });
         }
       });
@@ -706,7 +739,7 @@
     if (job.locked && !jobPending) {
       headingNodes(tree).forEach(function (h) {
         if (headingLockInfo(h).locked) return;
-        if (sumAtoms(inst, headingAtoms(inst, tree, h).filter(isScalable)) > 0) fresh.push(h.data.title);
+        if (sumAtoms(inst, headingAtoms(inst, tree, h)) > 0) fresh.push(h.data.title);
       });
       var jobTotal = sumAtoms(inst, allAtoms(inst, tree));
       if (Math.abs(jobTotal - job.amount) >= TOLERANCE) jobOff = { total: jobTotal, amount: job.amount };
@@ -759,6 +792,23 @@
       // The row is a table inside the anchor; the heading name is in its first cell.
       var $host = $a.find('td.name_cell > div').first();
       if (!$host.length) $host = $a;
+      // Roll-up on the right of the row (beside HireHop's own total), only for
+      // headings that contain other headings.
+      var ru = rollupTotal(inst, tree, h);
+      var $ruCell = $a.find('td.column_UNIT_PRICE').first();
+      var $ruOld = $ruCell.find('.spl_rollup');
+      if (!ru.subs) {
+        $ruOld.remove();
+      } else if ($ruCell.length) {
+        var $ru = $ruOld.length ? $ruOld : $('<span class="spl_rollup">').appendTo($ruCell.children('div').first());
+        $ruCell.css('overflow', 'visible').children('div').first().css('overflow', 'visible');
+        $ru.css({
+          display: 'block', width: '146px', textAlign: 'right', whiteSpace: 'nowrap',
+          fontWeight: 'bold', fontStyle: 'normal', fontSize: '11px', color: '#1f4e79'
+        }).attr('title', 'Everything inside ' + h.data.title + ' including its ' + ru.subs + ' sub-heading' + (ru.subs === 1 ? '' : 's') + ', ex VAT')
+          .text('All inside ' + money(ru.total));
+      }
+
       var info = headingLockInfo(h);
       var $old = $a.find('.spl_badge');
       if ($old.length && !$old.first().parent().is($host)) { $old.remove(); $old = $(); }
@@ -775,6 +825,147 @@
       }).attr('title', (off ? 'Locked price ' + money(info.amount) + ' - waiting to adjust' : 'Price locked at ' + money(info.amount)) +
         (niceTime(cfValue(h.data, F.TIME)) ? ' (locked ' + niceTime(cfValue(h.data, F.TIME)) + ')' : '')).text(text);
     });
+  }
+
+  // ------------------------------------------------------------------ search
+
+  var SEARCH_FIELDS = ['title', 'alt_title', 'PART_NUMBER', 'ADDITIONAL', 'TECHNICAL', 'DESCRIPTION', 'BARCODES'];
+
+  function injectStyle() {
+    if (document.getElementById('spl_search_style')) return;
+    var st = document.createElement('style');
+    st.id = 'spl_search_style';
+    st.textContent = '.jstree-anchor.spl_hit { background: #fff3a3 !important; } ' +
+      '.jstree-anchor.spl_hit_cur { background: #ffd24d !important; box-shadow: inset 0 0 0 2px #e0a050; }';
+    document.head.appendChild(st);
+  }
+
+  function searchText(node) {
+    var d = node.data || {};
+    var parts = [];
+    SEARCH_FIELDS.forEach(function (f) { if (d[f]) parts.push(String(d[f])); });
+    return parts.join(' ').toLowerCase();
+  }
+
+  function setCount(inst) {
+    if (!inst.__spl_count) return;
+    var n = (inst.__spl_hits || []).length;
+    var terms = (inst.__spl_query || '').trim();
+    inst.__spl_count.text(n ? (inst.__spl_hitIdx + 1) + ' of ' + n : (terms ? 'No matches' : ''));
+  }
+
+  function paintHits(inst) {
+    var $t = inst.items_to_supply_tree;
+    var tree = $t && $t.jstree(true);
+    if (!tree) return;
+    var hits = inst.__spl_hits || [];
+    if (!hits.length && !inst.__spl_painted) return;
+    $t.find('.spl_hit, .spl_hit_cur').removeClass('spl_hit spl_hit_cur');
+    hits.forEach(function (id, i) {
+      var $li = tree.get_node(id, true);
+      if ($li && $li.length) $li.children('.jstree-anchor').first().addClass(i === inst.__spl_hitIdx ? 'spl_hit spl_hit_cur' : 'spl_hit');
+    });
+    inst.__spl_painted = hits.length > 0;
+  }
+
+  function scrollToHit(inst) {
+    var tree = inst.items_to_supply_tree.jstree(true);
+    var id = (inst.__spl_hits || [])[inst.__spl_hitIdx];
+    if (!id) return;
+    var $li = tree.get_node(id, true);
+    var a = $li && $li.length ? $li.children('.jstree-anchor')[0] : null;
+    if (a && a.scrollIntoView) a.scrollIntoView({ block: 'center' });
+  }
+
+  function stepHit(inst, dir) {
+    var n = (inst.__spl_hits || []).length;
+    if (!n) return;
+    inst.__spl_hitIdx = (inst.__spl_hitIdx + dir + n) % n;
+    paintHits(inst);
+    setCount(inst);
+    scrollToHit(inst);
+  }
+
+  // Highlight lines matching every word typed (name, part number, descriptions,
+  // barcodes), kit contents included. quiet = re-check after a change to the
+  // list: no opening of kits and no scrolling.
+  function runSearch(inst, query, quiet) {
+    var tree = inst.items_to_supply_tree.jstree(true);
+    if (!tree) return;
+    inst.__spl_query = query || '';
+    var terms = inst.__spl_query.toLowerCase().split(/\s+/).filter(Boolean);
+    var hits = [];
+    if (terms.length) {
+      tree.get_json('#', { flat: true }).forEach(function (j) {
+        var n = tree.get_node(j.id);
+        if (!n || !n.data) return;
+        var t = searchText(n);
+        if (terms.every(function (w) { return t.indexOf(w) > -1; })) hits.push(n.id);
+      });
+    }
+    inst.__spl_hits = hits;
+    inst.__spl_hitIdx = hits.length ? Math.min(Math.max(inst.__spl_hitIdx || 0, 0), hits.length - 1) : -1;
+    if (!quiet) inst.__spl_hitIdx = hits.length ? 0 : -1;
+
+    if (!quiet) {
+      inst.__spl_opened = inst.__spl_opened || [];
+      if (!terms.length) {
+        // Search cleared: close what the search opened.
+        inst.__spl_opened.forEach(function (id) {
+          var n = tree.get_node(id);
+          if (n && tree.is_open(n)) tree.close_node(n, 0);
+        });
+        inst.__spl_opened = [];
+      }
+      hits.forEach(function (id) {
+        var p = tree.get_node(id).parent;
+        while (p && p !== '#') {
+          var pn = tree.get_node(p);
+          if (pn && !tree.is_open(pn)) {
+            tree.open_node(pn, false, 0);
+            if (inst.__spl_opened.indexOf(pn.id) < 0) inst.__spl_opened.push(pn.id);
+          }
+          p = pn ? pn.parent : null;
+        }
+      });
+    }
+    paintHits(inst);
+    setCount(inst);
+    if (!quiet && hits.length) scrollToHit(inst);
+  }
+
+  function refreshHits(inst) {
+    if (inst.__spl_query && !inst.__spl_busy) runSearch(inst, inst.__spl_query, true);
+  }
+
+  function ensureSearch(inst) {
+    var $row = inst.__spl_search;
+    if ($row && $row.length && $.contains(document, $row[0])) return;
+    var $anchor = inst.element.find('.entire_tree_container').first();
+    if (!$anchor.length) return;
+    injectStyle();
+    $row = inst.__spl_search = $('<div class="spl_search">').css({ margin: '4px 0', display: 'flex', alignItems: 'center', fontSize: '12px' });
+    var $in = $('<input type="search" class="spl_search_input" placeholder="Search items, part numbers, descriptions (kit contents too)">')
+      .css({ flex: '0 1 380px', padding: '3px 6px', marginRight: '6px' }).val(inst.__spl_query || '');
+    var $count = inst.__spl_count = $('<span class="spl_search_count">').css({ color: '#555', minWidth: '70px', marginLeft: '6px' });
+    var btn = function (label, title) {
+      return $('<button type="button">').text(label).attr('title', title).css({ padding: '1px 8px', marginRight: '4px', cursor: 'pointer' });
+    };
+    var $prev = btn('\u25B2', 'Previous match (Shift+Enter)').on('click', function () { stepHit(inst, -1); });
+    var $next = btn('\u25BC', 'Next match (Enter)').on('click', function () { stepHit(inst, 1); });
+    var $clear = btn('Clear', 'Clear the search').on('click', function () { $in.val(''); runSearch(inst, ''); });
+    var timer = null;
+    $in.on('input', function () {
+      clearTimeout(timer);
+      timer = setTimeout(function () { runSearch(inst, $in.val()); }, 200);
+    }).on('keydown', function (e) {
+      e.stopPropagation();
+      if (e.which === 13) { e.preventDefault(); stepHit(inst, e.shiftKey ? -1 : 1); }
+      else if (e.which === 27) { $in.val(''); runSearch(inst, ''); }
+    }).on('keyup keypress', function (e) { e.stopPropagation(); });
+    $row.append($in, $prev, $next, $clear, $count);
+    $anchor.before($row);
+    setCount(inst);
   }
 
   // ------------------------------------------------------------ Job tab status
@@ -860,7 +1051,7 @@
     inst.update_headings_totals = function () {
       var r = origUHT.apply(this, arguments);
       schedule(inst);
-      setTimeout(function () { decorate(inst); }, 50);
+      setTimeout(function () { decorate(inst); refreshHits(inst); }, 50);
       return r;
     };
 
@@ -965,7 +1156,7 @@
     });
     $('.custom_itemsFrame').each(function () {
       var inst = $(this).data('customItems');
-      if (inst && inst.__spl_patched) decorate(inst);
+      if (inst && inst.__spl_patched) { decorate(inst); ensureSearch(inst); paintHits(inst); }
       if (inst && inst.__spl_patched && !inst.__spl_busy && inst.__spl_jobSeen !== undefined &&
           inst.__spl_jobSeen !== jobLockInfo(inst).locked) schedule(inst);
     });
