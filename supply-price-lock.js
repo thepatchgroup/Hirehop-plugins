@@ -29,9 +29,10 @@
  *  - Labour-only headings, and headings that total 0, are locked too (labour is never
  *    discounted); if a labour-only one goes off its price, Re-lock at current prices
  *    accepts the new total.
- *  - "Lock for quote" (press just before printing or emailing the quote) locks every
- *    heading and the job at the current prices and tags the lock with the version the
- *    quote will print (archive count + 1), e.g. "V14".
+ *  - "Lock for quote" creates the next quote version: it locks every heading and the
+ *    job at the current prices, tags the lock with the version (archive count + 1,
+ *    e.g. "V14") and saves the "Quote sent - V14 - date" archive. The quote templates
+ *    print the job's version field (or "Draft") and no longer archive on print.
  *    Optional Text fields (30 characters): price_lock_version (heading), job_price_lock_version (job).
  *    Re-locking without sending clears the version on what it re-locks.
  *
@@ -473,7 +474,7 @@
     relock: ['Re-lock at current prices', 'Accept the current prices as the new locked prices', function (inst) { relock(inst); }],
     lock: ['Lock job at current prices', 'Lock the job (and every heading) at the prices as they are now', function (inst) { relock(inst, { jobOn: true }); }],
     unlock: ['Unlock job', 'Unlock the job and every heading', function (inst) { unlockJob(inst); }],
-    sendq: ['Lock for quote', 'Press just before printing or emailing the quote: locks the job and every heading at the current prices and tags them with the version the quote will print (e.g. V14)', function (inst) { sendLock(inst); }]
+    sendq: ['Lock for quote', 'Creates the next quote version: locks the job and every heading at the current prices, tags them with the version (e.g. V14) and saves the \u201cQuote sent - V14\u201d archive. Then print or email the quote.', function (inst) { sendLock(inst); }]
   };
 
   function addButton(host, inst, name) {
@@ -777,7 +778,13 @@
       await saveJobFields(inst, true, jobTotal, tag);
       await waitFor(function () { var j = jobLockInfo(inst); return j.locked && (!hasField('job', F.JVER) || j.ver === tag); }, 5000);
       inst.__spl_jobSeen = true;
-      showBar(inst, '\uD83D\uDD12 Locked as ' + tag + ' at ' + money(jobTotal) + '. Now print or email the quote: it will show Version ' + tag.slice(1) + '.', 'ok');
+      // The new version is the archive (a copy of the supply list as locked).
+      say('Saving ' + tag + '\u2026');
+      var desc = 'Quote sent - ' + tag + ' - ' + new Date().toLocaleDateString('en-GB');
+      var ok = await saveArchive(desc);
+      if (!ok) throw new Error('the prices are locked as ' + tag + ' but HireHop did not save the archive "' + desc + '"');
+      refreshArchiveTab();
+      showBar(inst, '\uD83D\uDD12 Saved ' + tag + ' at ' + money(jobTotal) + ' (archive \u201c' + desc + '\u201d). Print or email the quote: it will show Version ' + tag.slice(1) + '.', 'ok');
     } catch (e) {
       showBar(inst, '\uD83D\uDD12 Lock for quote stopped: ' + (e && e.message ? e.message : e), e && e.cooldown ? 'warn' : 'error', true);
       if (window.console) console.error('[supply-price-lock]', e);
@@ -786,6 +793,35 @@
       inst.__spl_force = null;
       inst.__spl_busy = false;
     }
+  }
+
+  // Save an archive on this job (HireHop keeps a copy of the supply list in it).
+  async function saveArchive(desc) {
+    var id = window.job_data && window.job_data.ID;
+    try {
+      var r = await fetch('/php_functions/archive_insert.php', {
+        method: 'POST', credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: 'job=' + encodeURIComponent(id) + '&desc=' + encodeURIComponent(desc)
+      });
+      if (!r.ok) return false;
+      var t = await r.text();
+      return !/error|warning/i.test(t);
+    } catch (e) { return false; }
+  }
+
+  // Update the Archive tab's count and list, if HireHop has built it.
+  function refreshArchiveTab() {
+    try {
+      var $a = $('a[href="#archives_tab"]');
+      var m = /\((\d+)\)/.exec($a.text());
+      if (m) $a.text($a.text().replace(/\(\d+\)/, '(' + (parseInt(m[1], 10) + 1) + ')'));
+      if (window.job_data && window.job_data.ARCHIVES !== undefined) window.job_data.ARCHIVES = String(intval0(window.job_data.ARCHIVES) + 1);
+      $('.custom_archiveFrame, :data(customArchive)').each(function () {
+        var w = $(this).data('customArchive');
+        if (w && typeof w.refresh === 'function') w.refresh();
+      });
+    } catch (e) { /* only cosmetic */ }
   }
 
   // Unlock the job; the check that follows then unlocks every heading.
