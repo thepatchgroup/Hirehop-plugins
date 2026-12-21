@@ -29,9 +29,9 @@
  *  - Labour-only headings, and headings that total 0, are locked too (labour is never
  *    discounted); if a labour-only one goes off its price, Re-lock at current prices
  *    accepts the new total.
- *  - "Lock for quote" / "Lock for confirmation" (press just before printing or emailing
- *    it) locks every heading and the job at the current prices and tags the lock with
- *    the version the document will print (archive count + 1), e.g. "Quote V14".
+ *  - "Lock for quote" (press just before printing or emailing the quote) locks every
+ *    heading and the job at the current prices and tags the lock with the version the
+ *    quote will print (archive count + 1), e.g. "V14".
  *    Optional Text fields (30 characters): price_lock_version (heading), job_price_lock_version (job).
  *    Re-locking without sending clears the version on what it re-locks.
  *
@@ -56,8 +56,8 @@
     JAMT: 'job_price_lock_amount',
     TIME: 'price_lock_time',        // optional: Date and time, on headings
     JTIME: 'job_price_lock_time',   // optional: Date and time, on the job
-    VER: 'price_lock_version',      // optional: Text, on headings ("Quote V14")
-    JVER: 'job_price_lock_version'  // optional: Text, on the job ("Quote V14")
+    VER: 'price_lock_version',      // optional: Text, on headings ("V14")
+    JVER: 'job_price_lock_version'  // optional: Text, on the job ("V14")
   };
 
   var SCAN_INTERVAL_MS = 1500;
@@ -473,8 +473,7 @@
     relock: ['Re-lock at current prices', 'Accept the current prices as the new locked prices', function (inst) { relock(inst); }],
     lock: ['Lock job at current prices', 'Lock the job (and every heading) at the prices as they are now', function (inst) { relock(inst, { jobOn: true }); }],
     unlock: ['Unlock job', 'Unlock the job and every heading', function (inst) { unlockJob(inst); }],
-    sendq: ['Lock for quote', 'Press just before printing or emailing the quote: locks the job and every heading at the current prices and tags them \u201cQuote V..\u201d with the version the quote will print', function (inst) { sendLock(inst, 'Quote'); }],
-    sendc: ['Lock for confirmation', 'Press just before printing or emailing the order confirmation: locks the job and every heading at the current prices and tags them \u201cConfirmation V..\u201d with the version it will print', function (inst) { sendLock(inst, 'Confirmation'); }]
+    sendq: ['Lock for quote', 'Press just before printing or emailing the quote: locks the job and every heading at the current prices and tags them with the version the quote will print (e.g. V14)', function (inst) { sendLock(inst); }]
   };
 
   function addButton(host, inst, name) {
@@ -746,9 +745,9 @@
     }
   }
 
-  // Lock for sending: lock the job and every heading at the current prices and tag
+  // Lock for quote: lock the job and every heading at the current prices and tag
   // them with the version the quote / confirmation will print (archive count + 1).
-  async function sendLock(inst, doc) {
+  async function sendLock(inst) {
     if (inst.__spl_busy) return;
     var tree = inst.items_to_supply_tree.jstree(true);
     if (!tree || cooling(inst)) return;
@@ -757,8 +756,7 @@
     var say = function (t) { showBar(inst, '\uD83D\uDD12 ' + t, 'info'); };
     try {
       say('Checking the version number\u2026');
-      var vno = await nextVersion();
-      var tag = (doc || 'Quote') + ' ' + vno;
+      var tag = await nextVersion();
       setWorking(true); hid = true;
       var tagHeads = hasField('items_heading', F.VER);
       var todo = [];
@@ -779,10 +777,9 @@
       await saveJobFields(inst, true, jobTotal, tag);
       await waitFor(function () { var j = jobLockInfo(inst); return j.locked && (!hasField('job', F.JVER) || j.ver === tag); }, 5000);
       inst.__spl_jobSeen = true;
-      showBar(inst, '\uD83D\uDD12 Locked as ' + tag + ' at ' + money(jobTotal) + '. Now print or email the ' + (doc === 'Confirmation' ? 'order confirmation' : 'quote') +
-        ': it will show Version ' + vno.slice(1) + '.', 'ok');
+      showBar(inst, '\uD83D\uDD12 Locked as ' + tag + ' at ' + money(jobTotal) + '. Now print or email the quote: it will show Version ' + tag.slice(1) + '.', 'ok');
     } catch (e) {
-      showBar(inst, '\uD83D\uDD12 Lock for sending stopped: ' + (e && e.message ? e.message : e), e && e.cooldown ? 'warn' : 'error', true);
+      showBar(inst, '\uD83D\uDD12 Lock for quote stopped: ' + (e && e.message ? e.message : e), e && e.cooldown ? 'warn' : 'error', true);
       if (window.console) console.error('[supply-price-lock]', e);
     } finally {
       if (hid) setWorking(false);
@@ -858,11 +855,11 @@
       var btns = [];
       if (p.off.length || p.jobPending) btns.push('apply');
       if (p.off.length || p.fresh.length || p.jobOff) btns.push('relock');
-      btns.push('sendq', 'sendc');
+      btns.push('sendq');
       showBar(inst, '\uD83D\uDD12 ' + msg.join('. ') + '.', 'warn', btns);
     } else {
       var s = idleSummary(inst, tree);
-      showBar(inst, s || '\uD83D\uDD13 No price locks on this job.', s ? 'ok' : 'info', ['sendq', 'sendc']);
+      showBar(inst, s || '\uD83D\uDD13 No price locks on this job.', s ? 'ok' : 'info', ['sendq']);
     }
   }
 
@@ -1103,7 +1100,7 @@
         detail = 'Open the Supplying tab to see whether any heading is off its price.';
         kind = job.locked ? 'ok' : 'info';
         if (job.locked) btns.push('apply', 'relock');
-        btns.push(job.locked ? 'unlock' : 'lock', 'sendq', 'sendc');
+        btns.push(job.locked ? 'unlock' : 'lock', 'sendq');
       } else {
         var p = pendingSummary(inst, tree);
         var bits = [];
@@ -1120,7 +1117,7 @@
         }
         if (p.off.length || p.jobPending) btns.push('apply');
         if (p.off.length || p.fresh.length || p.jobOff) btns.push('relock');
-        btns.push(job.locked ? 'unlock' : 'lock', 'sendq', 'sendc');
+        btns.push(job.locked ? 'unlock' : 'lock', 'sendq');
       }
     }
 
