@@ -961,10 +961,19 @@
       // 3. Upload it to Files.
       var date = window.moment ? window.moment().format('DD-MM-YYYY') : new Date().toLocaleDateString('en-GB').replace(/\//g, '-');
       var names = (await listFiles()).map(function (f) { return String(f.NAME); });
-      // Same name as Save PDF gives (the quote's title), e.g. "Job - Patch Group Quotation 3071 - V14".
-      var clean = String(title || '').replace(/[\\\/:*?"<>|]+/g, '-').replace(/\s+/g, ' ').trim();
-      var base = clean && clean.indexOf(job.ver) > -1 ? clean : 'Quote ' + job.ver + ' - ' + date, name = base + '.pdf', n = 2;
-      while (names.indexOf(name) > -1) name = base + ' (' + (n++) + ').pdf';
+      // HireHop keeps 45 characters of a file name. Use the quote's title (the name Save PDF
+      // gives) if it fits; otherwise "Job name - 3071 - V14", shortening only the job name.
+      var clean = function (t) { return String(t || '').replace(/[\\\/:*?"<>|]+/g, '-').replace(/\s+/g, ' ').trim(); };
+      var nameFor = function (extra) {
+        var max = 45 - extra.length;
+        var t = clean(title);
+        if (t && t.indexOf(job.ver) > -1 && t.length <= max) return t + extra;
+        var tail = ' - ' + id + ' - ' + job.ver;
+        var jn = clean(window.job_data && window.job_data.JOB_NAME).slice(0, Math.max(0, max - tail.length)).replace(/[\s-]+$/, '');
+        return (jn ? jn + tail : 'Quote ' + id + ' - ' + job.ver) + extra;
+      };
+      var name = nameFor('') + '.pdf', n = 2;
+      while (names.indexOf(name) > -1 || names.indexOf(name.replace(/\.pdf$/, '')) > -1) name = nameFor(' (' + (n++) + ')') + '.pdf';
       say('Saving ' + name + '\u2026');
       var fd = new FormData();
       fd.append('file', new File([blob], name, { type: 'application/pdf' }));
