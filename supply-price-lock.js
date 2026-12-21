@@ -34,9 +34,8 @@
  *    e.g. "V14") and saves the "Quote sent - V14 - date" archive. The quote templates
  *    print the job's version field (or "Draft") and no longer archive on print.
  *    Optional Text fields (30 characters): price_lock_version (heading), job_price_lock_version (job).
- *  - "Save quote to Files" (once the job has a version): choose the quote's ticks in a pop-up
- *    (starting from the ones last used), then HireHop makes the quote PDF and it is saved to
- *    the job's Files as "Quote V14 - dd-mm-yyyy.pdf", with what you typed as "what's changed"
+ *  - "Save to Files" in the quote preview (once the job has a version): the ticks on screen are
+ *    saved on the job, HireHop makes the quote PDF, and it is saved to the job's Files as "Quote V14 - dd-mm-yyyy.pdf", with what you typed as "what's changed"
  *    as its description and the "Show in portal" file field ticked (the full list of ticks goes
  *    in the optional files Text field quote_ticks). The ticks are kept in the job field quote_options
  *    (Text) so HireHop's PDF maker can use them.
@@ -474,6 +473,17 @@
 
   // While adjusting, HireHop's own edit boxes are used behind the scenes;
   // keep them invisible so nothing flashes on screen.
+  // Hides only the job Edit box while the plugin uses it (the quote preview stays visible).
+  function setQuiet(on) {
+    if (!document.getElementById('spl_quiet_style')) {
+      var st = document.createElement('style');
+      st.id = 'spl_quiet_style';
+      st.textContent = 'body.spl_quiet .ui-dialog:has(#edit_dialog) { visibility: hidden !important; }';
+      document.head.appendChild(st);
+    }
+    document.body.classList.toggle('spl_quiet', !!on);
+  }
+
   function setWorking(on) {
     if (!document.getElementById('spl_style')) {
       var st = document.createElement('style');
@@ -501,8 +511,6 @@
     relock: ['Re-lock at current prices', 'Accept the current prices as the new locked prices', function (inst) { relock(inst); }],
     lock: ['Lock job at current prices', 'Lock the job (and every heading) at the prices as they are now', function (inst) { relock(inst, { jobOn: true }); }],
     unlock: ['Unlock job', 'Unlock the job and every heading', function (inst) { unlockJob(inst); }],
-    savepdf: ['Save quote to Files', 'Make the quote PDF for this version, with the ticks you choose, and save it to the job\u2019s Files', function (inst) { openSaveDialog(inst); },
-      function (inst) { return jobLockInfo(inst || { options: {} }).ver ? '' : 'Lock to new version first: the quote is still a Draft'; }],
     sendq: ['Lock to new version', 'Creates the next quote version: locks the job and every heading at the current prices, tags them with the version (e.g. V14) and saves the \u201cQuote sent - V14\u201d archive. Then print or email the quote.', function (inst) { sendLock(inst); }]
   };
 
@@ -876,63 +884,6 @@
 
 
 
-  function openSaveDialog(inst) {
-    if (inst.__spl_busy) return;
-    var job = jobLockInfo(inst);
-    if (!job.ver) { showBar(inst, '\uD83D\uDD12 Lock to new version first: the quote is still a Draft.', 'warn', ['sendq']); return; }
-    if (!fieldDefinition('job', F.QOPTS)) {
-      showBar(inst, '\uD83D\uDD12 Save quote to Files needs the job custom field \u201c' + F.QOPTS + '\u201d (Text). Create it in Settings, then reload the job.', 'warn');
-      return;
-    }
-    var tree = inst.items_to_supply_tree.jstree(true);
-    var p = tree ? pendingSummary(inst, tree) : { off: [] };
-    if ((p.off.length || p.jobOff || p.fresh.length) &&
-        !window.confirm('Some prices have changed since ' + job.ver + ' was locked, so this PDF won\u2019t match ' + job.ver + '.\n\nSave it anyway?')) return;
-
-    var opts = readQuoteOpts(inst);
-    var $d = $('<div class="spl_save_dlg">').css({ fontSize: '13px' });
-    $('<div>').css({ marginBottom: '8px' }).text('Quote ' + job.ver + ' \u2013 choose what goes on this PDF:').appendTo($d);
-    var $grid = $('<div>').css({ columns: 2, columnGap: '18px' }).appendTo($d);
-    var boxes = {};
-    QOPTS.forEach(function (q) {
-      var $l = $('<label>').css({ display: 'block', breakInside: 'avoid', margin: '3px 0', cursor: 'pointer' }).appendTo($grid);
-      boxes[q[0]] = $('<input type="checkbox">').prop('checked', !!opts[q[0]]).css({ marginRight: '6px' }).appendTo($l)
-        .on('change', function () {
-          if (this.checked && QCLASH[q[0]]) QCLASH[q[0]].forEach(function (k) { boxes[k].prop('checked', false); });
-        });
-      $('<span>').text(q[2]).appendTo($l);
-    });
-    // What's changed: becomes the file's description (HireHop keeps about 45 characters).
-    var $dl = $('<label>').css({ display: 'block', marginTop: '10px', paddingTop: '8px', borderTop: '1px solid #ddd' }).appendTo($d);
-    $('<div>').css({ marginBottom: '3px' }).text('What\u2019s changed (goes in the file\u2019s description):').appendTo($dl);
-    var $desc = $('<input type="text" maxlength="45">').attr('placeholder', 'e.g. Added 2 x D40, removed monitors')
-      .css({ width: '100%', boxSizing: 'border-box', padding: '3px 6px' }).appendTo($dl)
-      .on('keydown keyup keypress', function (e) { e.stopPropagation(); });
-    var $cnt = $('<div>').css({ fontSize: '11px', color: '#777', textAlign: 'right' }).text('0 / 45').appendTo($dl);
-    $desc.on('input', function () { $cnt.text(this.value.length + ' / 45'); });
-    var $portal = null;
-    if (fieldDefinition('files', F.PORTAL)) {
-      var $pl = $('<label>').css({ display: 'block', marginTop: '10px', paddingTop: '8px', borderTop: '1px solid #ddd', cursor: 'pointer' }).appendTo($d);
-      $portal = $('<input type="checkbox">').prop('checked', true).css({ marginRight: '6px' }).appendTo($pl);
-      $('<span>').text('Show in client portal').appendTo($pl);
-    }
-    $d.dialog({
-      title: 'Save quote ' + job.ver + ' to Files', modal: true, width: 560,
-      close: function () { $d.dialog('destroy').remove(); },
-      buttons: [
-        { text: 'Cancel', click: function () { $d.dialog('close'); } },
-        { text: 'Save PDF to Files', click: function () {
-          var chosen = {};
-          QOPTS.forEach(function (q) { chosen[q[0]] = boxes[q[0]].prop('checked'); });
-          var portal = $portal ? $portal.prop('checked') : null;
-          var what = $.trim($desc.val());
-          $d.dialog('close');
-          saveQuoteToFiles(inst, chosen, portal, what);
-        } }
-      ]
-    });
-  }
-
   // Saves one text custom field on the job through its own Edit box (kept invisible).
   async function saveJobText(inst, name, value) {
     $('#edit_btn').first().trigger('click');
@@ -967,23 +918,38 @@
     return (r && r.data) || [];
   }
 
-  async function saveQuoteToFiles(inst, opts, portal, what) {
-    if (inst.__spl_busy || cooling(inst)) return;
-    inst.__spl_busy = true;
-    var say = function (t) { showBar(inst, '\uD83D\uDCC4 ' + t, 'info'); };
+  // Saves the quote PDF to the job's Files. Called by the quote preview's "Save to Files"
+  // button (through window.patchQuoteFiles). Returns { ok, message }.
+  var filesBusy = false;
+  async function saveQuoteToFiles(opts, portal, what, ver, say) {
+    say = say || function () {};
     var id = window.job_data && window.job_data.ID;
+    var inst = findInst();
+    if (filesBusy || (inst && inst.__spl_busy)) return { ok: false, message: 'The plugin is busy: try again in a moment.' };
+    var job = jobLockInfo(inst || { options: {} });
+    if (!job.ver) return { ok: false, message: 'Lock to new version first: this quote is a Draft.' };
+    if (ver && ver !== job.ver) return { ok: false, message: 'The job is now ' + job.ver + ': close and reopen the preview.' };
+    if (!fieldDefinition('job', F.QOPTS)) return { ok: false, message: 'Needs the job field \u201c' + F.QOPTS + '\u201d (Text).' };
+    var tree = inst && inst.items_to_supply_tree && inst.items_to_supply_tree.jstree(true);
+    if (tree) {
+      var p = pendingSummary(inst, tree);
+      if ((p.off.length || p.jobOff || p.fresh.length) &&
+          !window.confirm('Some prices have changed since ' + job.ver + ' was locked, so this PDF won\u2019t match ' + job.ver + '.\n\nSave it to Files anyway?'))
+        return { ok: false, message: 'Not saved.' };
+    }
+    filesBusy = true;
+    if (inst) inst.__spl_busy = true;
     try {
-      var ver = jobLockInfo(inst).ver;
       // 1. The ticks: on screen (this browser) and on the job (for HireHop's PDF maker).
       writeLocalOpts(opts);
       var code = encodeOpts(opts);
       if (jobFieldValue(inst, F.QOPTS) !== code) {
         say('Saving the ticks on the job\u2026');
-        setWorking(true);
-        try { await saveJobText(inst, F.QOPTS, code); } finally { setWorking(false); }
+        setQuiet(true);
+        try { await saveJobText(inst || { options: {} }, F.QOPTS, code); } finally { setQuiet(false); }
       }
       // 2. The PDF, made by HireHop from the quote document.
-      say('Making the ' + ver + ' PDF\u2026');
+      say('Making the ' + job.ver + ' PDF\u2026');
       var q = $.param({ main_id: id, type: 1, sub_id: 0, sub_type: 0, doc: QUOTE_DOC_ID, format: 'pdf', stn: 0, or: 0, ps: 'a4',
         tz: window.timezone || 'Europe/London', local: window.moment ? window.moment().format('YYYY-MM-DD HH:mm:ss') : '' });
       var res = await fetch('/modules/docmaker/merge-pdf-CHROMIUM.php?' + q, { credentials: 'same-origin' });
@@ -993,40 +959,52 @@
       // 3. Upload it to Files.
       var date = window.moment ? window.moment().format('DD-MM-YYYY') : new Date().toLocaleDateString('en-GB').replace(/\//g, '-');
       var names = (await listFiles()).map(function (f) { return String(f.NAME); });
-      var base = 'Quote ' + ver + ' - ' + date, name = base + '.pdf', n = 2;
+      var base = 'Quote ' + job.ver + ' - ' + date, name = base + '.pdf', n = 2;
       while (names.indexOf(name) > -1) name = base + ' (' + (n++) + ').pdf';
-      say('Saving ' + name + ' to Files\u2026');
+      say('Saving ' + name + '\u2026');
       var fd = new FormData();
       fd.append('file', new File([blob], name, { type: 'application/pdf' }));
       fd.append('main_id', id);
       fd.append('type', 1);
       var up = await fetch('/php_functions/attach_upload.php', { method: 'POST', body: fd, credentials: 'same-origin' }).then(function (x) { return x.json(); });
       if (!up || !up.id) throw new Error('HireHop did not take the file' + (up && up.error ? ' (' + up.error + ')' : ''));
-      // 4. Description (what went on it) and the portal tick.
+      // 4. Description (what's changed), the portal tick and the full list of ticks.
       var cf = {};
       var pdef = fieldDefinition('files', F.PORTAL);
-      if (pdef && portal !== null) cf[F.PORTAL] = { type: pdef.TYPE || 'boolean', value: portal ? '1' : '0' };
+      if (pdef && portal !== null && portal !== undefined) cf[F.PORTAL] = { type: pdef.TYPE || 'boolean', value: portal ? '1' : '0' };
       var tdef = fieldDefinition('files', F.TICKS);
       if (tdef) cf[F.TICKS] = { type: tdef.TYPE || 'string', value: optsSummary(opts) };
-      var desc = String(what || '').slice(0, 45);
       // HireHop adds the extension back on to the name itself.
-      var body = $.param({ ID: up.id, MAIN_ID: id, TYPE: 1, LINK: '', NAME: name.replace(/\.pdf$/i, ''), DESCRIPTION: desc,
+      var body = $.param({ ID: up.id, MAIN_ID: id, TYPE: 1, LINK: '', NAME: name.replace(/\.pdf$/i, ''), DESCRIPTION: String(what || '').slice(0, 45),
         CUSTOM_FIELDS: JSON.stringify(cf), local: window.moment ? window.moment().format('YYYY-MM-DD HH:mm:ss') : '', tz: window.timezone || '' });
       var ed = await fetch('/php_functions/attach_save_edit.php', { method: 'POST', credentials: 'same-origin',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: body }).then(function (x) { return x.json(); }).catch(function () { return null; });
       refreshFilesTab();
-      if (!ed || ed.error) {
-        showBar(inst, '\uD83D\uDCC4 Saved ' + name + ' to Files, but its description' + (pdef ? ' and portal tick' : '') + ' didn\u2019t save. Edit it in the Files tab.', 'warn');
-      } else {
-        showBar(inst, '\uD83D\uDCC4 Saved ' + name + ' to Files' + (pdef && portal ? ' (shown in the client portal)' : '') + '. Ticks: ' + optsSummary(opts) + '.', 'ok');
-      }
+      if (!ed || ed.error) return { ok: true, message: 'Saved ' + name + ' to Files, but its description' + (pdef ? ' and portal tick' : '') + ' didn\u2019t save: edit it in the Files tab.' };
+      return { ok: true, message: 'Saved ' + name + ' to Files' + (pdef && portal ? ' (shown in the client portal)' : '') + '.' };
     } catch (e) {
-      showBar(inst, '\uD83D\uDCC4 Save quote to Files stopped: ' + (e && e.message ? e.message : e), e && e.cooldown ? 'warn' : 'error');
       if (window.console) console.error('[supply-price-lock]', e);
+      return { ok: false, message: 'Not saved: ' + (e && e.message ? e.message : e) };
     } finally {
-      inst.__spl_busy = false;
+      filesBusy = false;
+      if (inst) inst.__spl_busy = false;
     }
   }
+
+  // For the quote preview (an iframe inside this job page).
+  window.patchQuoteFiles = {
+    version: 1,
+    status: function (jobRef) {
+      var job = jobLockInfo(findInst() || { options: {} });
+      return {
+        sameJob: !jobRef || String(jobRef) === String(window.job_data && window.job_data.ID),
+        ver: job.ver,
+        ready: !!fieldDefinition('job', F.QOPTS),
+        portal: !!fieldDefinition('files', F.PORTAL)
+      };
+    },
+    save: function (opts, portal, what, ver, say) { return saveQuoteToFiles(opts || {}, portal, what, ver, say); }
+  };
 
   function refreshFilesTab() {
     try {
@@ -1136,11 +1114,11 @@
       var btns = [];
       if (p.off.length || p.jobPending) btns.push('apply');
       if (p.off.length || p.fresh.length || p.jobOff) btns.push('relock');
-      btns.push('sendq', 'savepdf');
+      btns.push('sendq');
       showBar(inst, '\uD83D\uDD12 ' + msg.join('. ') + '.', 'warn', btns);
     } else {
       var s = idleSummary(inst, tree);
-      showBar(inst, s || '\uD83D\uDD13 No price locks on this job.', s ? 'ok' : 'info', ['sendq', 'savepdf']);
+      showBar(inst, s || '\uD83D\uDD13 No price locks on this job.', s ? 'ok' : 'info', ['sendq']);
     }
   }
 
@@ -1381,7 +1359,7 @@
         detail = 'Open the Supplying tab to see whether any heading is off its price.';
         kind = job.locked ? 'ok' : 'info';
         if (job.locked) btns.push('apply', 'relock');
-        btns.push(job.locked ? 'unlock' : 'lock', 'sendq', 'savepdf');
+        btns.push(job.locked ? 'unlock' : 'lock', 'sendq');
       } else {
         var p = pendingSummary(inst, tree);
         var bits = [];
@@ -1398,7 +1376,7 @@
         }
         if (p.off.length || p.jobPending) btns.push('apply');
         if (p.off.length || p.fresh.length || p.jobOff) btns.push('relock');
-        btns.push(job.locked ? 'unlock' : 'lock', 'sendq', 'savepdf');
+        btns.push(job.locked ? 'unlock' : 'lock', 'sendq');
       }
     }
 
