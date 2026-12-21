@@ -26,8 +26,9 @@
  *  - Headings that contain sub-headings show "All inside £x" (ex VAT) at the right of the row.
  *  - Search box above the list highlights lines by name, part number, description or
  *    barcode, kit contents included (Enter = next match).
- *  - Labour-only headings are locked too (labour is never discounted); if one goes off
- *    its price, Re-lock at current prices accepts the new total.
+ *  - Labour-only headings, and headings that total 0, are locked too (labour is never
+ *    discounted); if a labour-only one goes off its price, Re-lock at current prices
+ *    accepts the new total.
  *
  * Header items
  *  1. Heading price lock (per heading, native heading edit box)
@@ -260,7 +261,8 @@
     var priced = atoms.filter(function (a) { return atomPrice(inst, a) > 0; });
     var total = sumAtoms(inst, priced);
     if (!priced.length || total <= 0) return { error: 'no hire lines to adjust (labour and logistics are never discounted)' };
-    if (target <= 0) return { error: 'the locked price is no more than the labour and logistics in it' };
+    if (target < -TOLERANCE) return { error: 'the locked price is less than the labour and logistics in it' };
+    if (target < 0) target = 0;
     var factor = target / total;
     var lines = priced.map(function (a) {
       var old = atomPrice(inst, a);
@@ -524,9 +526,8 @@
     var heads = headingNodes(tree).filter(function (h) {
       var info = headingLockInfo(h);
       if (info.locked === job.locked) return false;
-      // Nothing to hold on a heading with no priced lines at all. Labour-only headings
-      // are locked too; labour is simply never discounted to balance them.
-      if (job.locked && sumAtoms(inst, headingAtoms(inst, tree, h)) <= 0) return false;
+      // Every heading is locked, even one that totals 0 (empty, labour only, or
+      // free items); labour is simply never discounted to balance a heading.
       return true;
     });
     for (var i = 0; i < heads.length; i++) {
@@ -666,7 +667,7 @@
         var total = sumAtoms(inst, atoms);
         if (info.locked) {
           if (Math.abs(total - info.amount) >= TOLERANCE) todo.push({ head: h, amount: total });
-        } else if (jobOn && total > 0) {
+        } else if (jobOn) {
           todo.push({ head: h, amount: total });
         }
       });
@@ -738,8 +739,7 @@
     var jobOff = null;
     if (job.locked && !jobPending) {
       headingNodes(tree).forEach(function (h) {
-        if (headingLockInfo(h).locked) return;
-        if (sumAtoms(inst, headingAtoms(inst, tree, h)) > 0) fresh.push(h.data.title);
+        if (!headingLockInfo(h).locked) fresh.push(h.data.title);
       });
       var jobTotal = sumAtoms(inst, allAtoms(inst, tree));
       if (Math.abs(jobTotal - job.amount) >= TOLERANCE) jobOff = { total: jobTotal, amount: job.amount };
@@ -792,20 +792,18 @@
       // The row is a table inside the anchor; the heading name is in its first cell.
       var $host = $a.find('td.name_cell > div').first();
       if (!$host.length) $host = $a;
-      // Roll-up on the right of the row (beside HireHop's own total), only for
-      // headings that contain other headings.
+      // Headings that contain other headings show everything inside them (ex VAT)
+      // inline after the heading name, just after the lock badge.
       var ru = rollupTotal(inst, tree, h);
-      var $ruCell = $a.find('td.column_UNIT_PRICE').first();
-      var $ruOld = $ruCell.find('.spl_rollup');
+      var $ruOld = $a.find('.spl_rollup');
+      if ($ruOld.length && !$ruOld.first().parent().is($host)) { $ruOld.remove(); $ruOld = $(); }
       if (!ru.subs) {
         $ruOld.remove();
-      } else if ($ruCell.length) {
-        var $ru = $ruOld.length ? $ruOld : $('<span class="spl_rollup">').appendTo($ruCell.children('div').first());
-        $ruCell.css('overflow', 'visible').children('div').first().css('overflow', 'visible');
+      } else {
+        var $ru = $ruOld.length ? $ruOld.first() : $('<span class="spl_rollup">').appendTo($host);
         $ru.css({
-          display: 'block', width: '136px', textAlign: 'right', whiteSpace: 'nowrap', lineHeight: '24px', marginTop: '-3px',
-          fontWeight: 'bold', fontStyle: 'italic', fontSize: '12px', color: '#1f4e79'
-        }).attr('title', 'Everything inside ' + h.data.title + ' including its ' + ru.subs + ' sub-heading' + (ru.subs === 1 ? '' : 's') + ', ex VAT')
+          marginLeft: '10px', whiteSpace: 'nowrap', fontWeight: 'bold', fontStyle: 'italic', fontSize: '12px', color: '#1f4e79'
+        }).attr('title', 'Everything inside ' + h.data.title + ', including its ' + ru.subs + ' sub-heading' + (ru.subs === 1 ? '' : 's') + ', ex VAT')
           .text('All inside ' + money(ru.total));
       }
 
@@ -816,7 +814,8 @@
       var total = sumAtoms(inst, headingAtoms(inst, tree, h));
       var off = Math.abs(total - info.amount) >= TOLERANCE;
       var text = '\uD83D\uDD12 ' + money(info.amount) + (off ? ' (now ' + money(total) + ')' : '');
-      var $b = $old.length ? $old.first() : $('<span class="spl_badge">').appendTo($host);
+      var $b = $old.length ? $old.first() : $('<span class="spl_badge">');
+      if (!$old.length) { var $ruNow = $host.find('.spl_rollup').first(); if ($ruNow.length) $b.insertBefore($ruNow); else $b.appendTo($host); }
       $b.css({
         marginLeft: '10px', padding: '0 6px', borderRadius: '9px', fontSize: '11px', whiteSpace: 'nowrap',
         border: '1px solid ' + (off ? '#e07070' : '#7bc47f'),
