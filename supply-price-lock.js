@@ -933,16 +933,18 @@
     var $box = je.custom_fields_container.find(':input.custom_field').filter(function () {
       var f = $(this).data('field'); return f && f.NAME === name;
     }).first();
-    if (!$box.length) {
-      je.element.dialog('close');
-      throw new Error('the field \u201c' + name + '\u201d isn\u2019t in the job Edit box (it must not be hidden from editing)');
-    }
-    $box.val(value).trigger('change');
+    // A field hidden from the Edit box has no box: the save adds it (see patchJobEdit).
+    if ($box.length) $box.val(value).trigger('change');
+    window.__spl_jobText = {};
+    window.__spl_jobText[name] = value;
     await sleep(200);
-    je.save_job_form();
-    var closed = await waitFor(function () { return !je.element.dialog('isOpen'); }, 20000);
-    if (!closed) failWith('saving the job did not finish', inst);
-    await waitFor(function () { return jobFieldValue(inst, name) === value; }, 5000);
+    try {
+      je.save_job_form();
+      var closed = await waitFor(function () { return !je.element.dialog('isOpen'); }, 20000);
+      if (!closed) failWith('saving the job did not finish', inst);
+    } finally { window.__spl_jobText = undefined; }
+    var saved = await waitFor(function () { return jobFieldValue(inst, name) === value; }, 6000);
+    if (!saved) throw new Error('HireHop did not keep the job field \u201c' + name + '\u201d');
   }
 
   async function listFiles() {
@@ -1505,7 +1507,9 @@
             if (window.__spl_jobVer === undefined && hasField('job', F.JVER)) cf[F.JVER] = verData('');
           }
         }
-        // Lock for sending / Re-lock / Unlock say what the version should be.
+        // Text fields set by the plugin (e.g. quote_options, which is hidden from the Edit box).
+        if (cf && window.__spl_jobText) $.each(window.__spl_jobText, function (k, v) { cf[k] = { type: 'string', value: v }; });
+        // Lock to new version / Re-lock / Unlock say what the version should be.
         if (cf && window.__spl_jobVer !== undefined && hasField('job', F.JVER)) cf[F.JVER] = verData(window.__spl_jobVer);
         else if (cf && cf[F.JLOCK] && !isTrue(cf[F.JLOCK].value) && hasField('job', F.JVER)) cf[F.JVER] = verData('');
       } catch (e) {
