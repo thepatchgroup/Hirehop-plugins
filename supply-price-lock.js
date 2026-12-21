@@ -36,8 +36,9 @@
  *    Optional Text fields (30 characters): price_lock_version (heading), job_price_lock_version (job).
  *  - "Save quote to Files" (once the job has a version): choose the quote's ticks in a pop-up
  *    (starting from the ones last used), then HireHop makes the quote PDF and it is saved to
- *    the job's Files as "Quote V14 - dd-mm-yyyy.pdf", with the ticks in its description and
- *    the "Show in portal" file field ticked. The ticks are kept in the job field quote_options
+ *    the job's Files as "Quote V14 - dd-mm-yyyy.pdf", with what you typed as "what's changed"
+ *    as its description and the "Show in portal" file field ticked (the full list of ticks goes
+ *    in the optional files Text field quote_ticks). The ticks are kept in the job field quote_options
  *    (Text) so HireHop's PDF maker can use them.
  *    Re-locking without sending clears the version on what it re-locks.
  *
@@ -873,11 +874,7 @@
     return on.length ? on.join(', ') : 'none';
   }
 
-  // HireHop keeps about 45 characters of a file's description.
-  function shortTicks(o) {
-    var t = optsSummary(o, true);
-    return t.length <= 45 ? t : t.slice(0, 44).replace(/,?\s*[^,]*$/, '') + '\u2026';
-  }
+
 
   function openSaveDialog(inst) {
     if (inst.__spl_busy) return;
@@ -905,6 +902,14 @@
         });
       $('<span>').text(q[2]).appendTo($l);
     });
+    // What's changed: becomes the file's description (HireHop keeps about 45 characters).
+    var $dl = $('<label>').css({ display: 'block', marginTop: '10px', paddingTop: '8px', borderTop: '1px solid #ddd' }).appendTo($d);
+    $('<div>').css({ marginBottom: '3px' }).text('What\u2019s changed (goes in the file\u2019s description):').appendTo($dl);
+    var $desc = $('<input type="text" maxlength="45">').attr('placeholder', 'e.g. Added 2 x D40, removed monitors')
+      .css({ width: '100%', boxSizing: 'border-box', padding: '3px 6px' }).appendTo($dl)
+      .on('keydown keyup keypress', function (e) { e.stopPropagation(); });
+    var $cnt = $('<div>').css({ fontSize: '11px', color: '#777', textAlign: 'right' }).text('0 / 45').appendTo($dl);
+    $desc.on('input', function () { $cnt.text(this.value.length + ' / 45'); });
     var $portal = null;
     if (fieldDefinition('files', F.PORTAL)) {
       var $pl = $('<label>').css({ display: 'block', marginTop: '10px', paddingTop: '8px', borderTop: '1px solid #ddd', cursor: 'pointer' }).appendTo($d);
@@ -920,8 +925,9 @@
           var chosen = {};
           QOPTS.forEach(function (q) { chosen[q[0]] = boxes[q[0]].prop('checked'); });
           var portal = $portal ? $portal.prop('checked') : null;
+          var what = $.trim($desc.val());
           $d.dialog('close');
-          saveQuoteToFiles(inst, chosen, portal);
+          saveQuoteToFiles(inst, chosen, portal, what);
         } }
       ]
     });
@@ -961,7 +967,7 @@
     return (r && r.data) || [];
   }
 
-  async function saveQuoteToFiles(inst, opts, portal) {
+  async function saveQuoteToFiles(inst, opts, portal, what) {
     if (inst.__spl_busy || cooling(inst)) return;
     inst.__spl_busy = true;
     var say = function (t) { showBar(inst, '\uD83D\uDCC4 ' + t, 'info'); };
@@ -1002,7 +1008,7 @@
       if (pdef && portal !== null) cf[F.PORTAL] = { type: pdef.TYPE || 'boolean', value: portal ? '1' : '0' };
       var tdef = fieldDefinition('files', F.TICKS);
       if (tdef) cf[F.TICKS] = { type: tdef.TYPE || 'string', value: optsSummary(opts) };
-      var desc = shortTicks(opts);
+      var desc = String(what || '').slice(0, 45);
       // HireHop adds the extension back on to the name itself.
       var body = $.param({ ID: up.id, MAIN_ID: id, TYPE: 1, LINK: '', NAME: name.replace(/\.pdf$/i, ''), DESCRIPTION: desc,
         CUSTOM_FIELDS: JSON.stringify(cf), local: window.moment ? window.moment().format('YYYY-MM-DD HH:mm:ss') : '', tz: window.timezone || '' });
