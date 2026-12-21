@@ -921,7 +921,7 @@
   // Saves the quote PDF to the job's Files. Called by the quote preview's "Save to Files"
   // button (through window.patchQuoteFiles). Returns { ok, message }.
   var filesBusy = false;
-  async function saveQuoteToFiles(opts, portal, what, ver, say, ask) {
+  async function saveQuoteToFiles(opts, portal, what, ver, say, ask, title) {
     say = say || function () {};
     // Questions are asked in the quote's own tab (it may be a separate tab from this job page).
     ask = ask || function (m) { return window.confirm(m); };
@@ -961,7 +961,9 @@
       // 3. Upload it to Files.
       var date = window.moment ? window.moment().format('DD-MM-YYYY') : new Date().toLocaleDateString('en-GB').replace(/\//g, '-');
       var names = (await listFiles()).map(function (f) { return String(f.NAME); });
-      var base = 'Quote ' + job.ver + ' - ' + date, name = base + '.pdf', n = 2;
+      // Same name as Save PDF gives (the quote's title), e.g. "Job - Patch Group Quotation 3071 - V14".
+      var clean = String(title || '').replace(/[\\\/:*?"<>|]+/g, '-').replace(/\s+/g, ' ').trim();
+      var base = clean && clean.indexOf(job.ver) > -1 ? clean : 'Quote ' + job.ver + ' - ' + date, name = base + '.pdf', n = 2;
       while (names.indexOf(name) > -1) name = base + ' (' + (n++) + ').pdf';
       say('Saving ' + name + '\u2026');
       var fd = new FormData();
@@ -1005,7 +1007,7 @@
         portal: !!fieldDefinition('files', F.PORTAL)
       };
     },
-    save: function (opts, portal, what, ver, say, ask) { return saveQuoteToFiles(opts || {}, portal, what, ver, say, ask); }
+    save: function (opts, portal, what, ver, say, ask, title) { return saveQuoteToFiles(opts || {}, portal, what, ver, say, ask, title); }
   };
 
   function refreshFilesTab() {
